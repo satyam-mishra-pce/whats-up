@@ -19,6 +19,10 @@
 
 ---
 
+[![Watch the WhatsUp launch film: Quiet. Without quitting.](docs/film/Thumbnail.png)](https://raw.githubusercontent.com/satyam-mishra-pce/whats-up/main/docs/film/WhatsUp-Web.mp4)
+
+[Watch the 40-second demo](https://raw.githubusercontent.com/satyam-mishra-pce/whats-up/main/docs/film/WhatsUp-Web.mp4) · [Vertical cut](https://raw.githubusercontent.com/satyam-mishra-pce/whats-up/main/docs/film/WhatsUp-Social.mp4) · [Film source and rendering instructions](docs/film/source/)
+
 ## Why WhatsUp?
 
 When you run **Claude Code**, **Codex**, **Cursor**, **Antigravity**, **Pi**, **Herdr**, **T3 Code**, or **Ollama** all day, your Mac fills up with `node`, `cargo`, `python`, `vite`, Playwright browsers, MCP servers, and detached dev servers left behind after an agent exits.
