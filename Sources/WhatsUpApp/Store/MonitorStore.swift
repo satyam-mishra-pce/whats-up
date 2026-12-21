@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import Observation
 import SwiftUI
+import UniformTypeIdentifiers
 import UserNotifications
 import WhatsUpCore
 
@@ -31,16 +32,25 @@ public enum MonitorTab: String, CaseIterable, Identifiable, Sendable {
     case projects = "Projects"
     case ports = "Ports"
     case models = "Models"
+    case history = "History"
 
     public var id: String { rawValue }
 
     var pieMode: PieChartMode {
         switch self {
         case .processes, .ports: .processes
-        case .agents, .projects: .agents
+        case .agents, .projects, .history: .agents
         case .models: .models
         }
     }
+}
+
+public enum HistoryBreakdownMode: String, CaseIterable, Identifiable, Sendable {
+    case owners = "Harnesses & Agents"
+    case processes = "Processes"
+    case summary = "Window Summary"
+
+    public var id: String { rawValue }
 }
 
 public enum TablePreset: String, CaseIterable, Identifiable, Sendable {
@@ -76,6 +86,7 @@ public enum TelemetryWindow: String, CaseIterable, Identifiable, Sendable {
     case oneMin = "1m"
     case fiveMin = "5m"
     case fifteenMin = "15m"
+    case thirtyMin = "30m"
 
     public var id: String { rawValue }
 
@@ -84,6 +95,7 @@ public enum TelemetryWindow: String, CaseIterable, Identifiable, Sendable {
         case .oneMin: 60
         case .fiveMin: 300
         case .fifteenMin: 900
+        case .thirtyMin: 1800
         }
     }
 }
@@ -537,6 +549,13 @@ public final class MonitorStore {
     // Live data
     public private(set) var snapshot: MonitorSnapshot = .empty
     public private(set) var history: [HistoryPoint] = []
+    public private(set) var savedHistorySummaries: [SavedHistorySummary] = []
+    public var loadedHistoryArchive: SavedHistoryArchive? = nil
+    public var historySelectedTimestamp: Date? = nil
+    public var historySelectedOwnerID: String? = nil
+    public var historySelectedProcessID: String? = nil
+    public var historyBreakdownMode: HistoryBreakdownMode = .owners
+    public var historySortByMemory: Bool = false
     public private(set) var lastError: String?
     public private(set) var statusMessage: String?
 
@@ -724,6 +743,9 @@ public final class MonitorStore {
                 selectedProcessIDs.removeAll()
                 inspectorTarget = nil
                 inspectorBackStack.removeAll()
+                historySelectedTimestamp = nil
+                historySelectedOwnerID = nil
+                historySelectedProcessID = nil
                 watchdogEngine.reset()
                 Task { await self.refreshNow(forcePorts: true) }
             }
@@ -732,6 +754,7 @@ public final class MonitorStore {
 
     private let engine = SamplingEngine()
     private let watchdogEngine = WatchdogEngine()
+    private let historyStorage = HistoryLibraryStorage()
     private var pollingTask: Task<Void, Never>?
     private var demoTick: Int = 0
     private var pollTick: Int = 0
@@ -743,8 +766,8 @@ public final class MonitorStore {
     private var messageClearTask: Task<Void, Never>?
     private var escalationTasks: [ProcessIdentity: Task<Void, Never>] = [:]
     private var processHistory: [ProcessIdentity: [ProcessHistoryPoint]] = [:]
-    private let maxHistoryPoints = 600
-    private let maxProcessHistoryPoints = 180
+    private let maxProcessHistoryPoints = 600
+    @ObservationIgnored private var lastRollingCheckpointAt: Date = .distantPast
 
     private struct DerivedCacheKey: Equatable {
         let generation: Int
@@ -863,7 +886,57 @@ public final class MonitorStore {
         self.watchdogAutoCleanOrphans = UserDefaults.standard.bool(forKey: Keys.watchdogAutoClean)
 
         observeMenuTracking()
+        observeAppTermination()
+        restorePersistedHistoryAndLibrary()
         startPolling()
+    }
+
+    private func observeAppTermination() {
+        let termObs = NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.checkpointRollingHistoryNow()
+            }
+        }
+        menuObservers.append(termObs)
+    }
+
+    private func restorePersistedHistoryAndLibrary() {
+        Task { [weak self] in
+            guard let self else { return }
+            let restored = await self.historyStorage.loadRollingHistory(
+                maxAgeSeconds: HistoryRetention.maxRetentionSeconds
+            )
+            let saved = await self.historyStorage.listSavedArchives()
+            self.savedHistorySummaries = saved
+            if !self.showDemoData, !restored.isEmpty {
+                var merged = restored + self.history
+                merged.sort { $0.timestamp < $1.timestamp }
+                // Deduplicate identical timestamps
+                var deduped: [HistoryPoint] = []
+                deduped.reserveCapacity(merged.count)
+                for pt in merged {
+                    if let last = deduped.last, abs(pt.timestamp.timeIntervalSince(last.timestamp)) < 0.25 {
+                        continue
+                    }
+                    deduped.append(pt)
+                }
+                HistoryRetention.pruneAndCompact(&deduped)
+                self.history = deduped
+            }
+        }
+    }
+
+    public func checkpointRollingHistoryNow() {
+        guard !showDemoData, !history.isEmpty else { return }
+        let pointsCopy = history
+        lastRollingCheckpointAt = Date()
+        Task.detached(priority: .utility) { [storage = self.historyStorage] in
+            try? await storage.saveRollingHistory(pointsCopy)
+        }
     }
 
     private func observeMenuTracking() {
@@ -1091,38 +1164,25 @@ public final class MonitorStore {
 
     private func seedDemoHistory(baseSystem: SystemMetricsSnapshot) {
         let now = Date()
-        var seeded: [HistoryPoint] = []
+        let seeded = DemoSnapshotGenerator.makeDemoHistory(
+            now: now,
+            baseSystem: baseSystem,
+            titleResolver: { [self] proc in
+                self.presentation(for: proc).title
+            }
+        )
         var seededByProc: [ProcessIdentity: [ProcessHistoryPoint]] = [:]
-        for i in stride(from: 30, through: 1, by: -1) {
-            let t = now.addingTimeInterval(-Double(i) * 1.5)
-            let snap = DemoSnapshotGenerator.makeSnapshot(tick: demoTick - i, baseSystem: baseSystem)
-            let cores = Double(max(1, snap.system.coreCount))
-            let topProc = snap.aiProcesses.max(by: { $0.cpuPercent < $1.cpuPercent })
-            seeded.append(
-                HistoryPoint(
-                    timestamp: t,
-                    systemCPUPercent: snap.system.cpuTotalPercent,
-                    aiSelfCPUPercent: min(100, snap.aiSelfCPUPercent / cores),
-                    aiSpawnedCPUPercent: min(100, snap.aiSpawnedCPUPercent / cores),
-                    systemUsedMemoryBytes: snap.system.usedMemoryBytes,
-                    aiSelfMemoryBytes: snap.aiSelfMemoryBytes,
-                    aiSpawnedMemoryBytes: snap.aiSpawnedMemoryBytes,
-                    aiDiskBytesPerSec: snap.aiTotalDiskBytesPerSec,
-                    topCulpritName: topProc?.name,
-                    topCulpritAgent: topProc?.agentKind?.shortName,
-                    gpuUtilizationPercent: snap.system.gpuUtilizationPercent
-                )
-            )
+        for pt in seeded.suffix(48) {
             processHistorySeq &+= 1
             let seq = processHistorySeq
-            for proc in snap.aiProcesses {
-                let pt = ProcessHistoryPoint(
+            for proc in pt.processes {
+                let sample = ProcessHistoryPoint(
                     id: seq,
-                    timestamp: t,
-                    cpuPercent: min(100, max(0, proc.cpuPercent / cores)),
+                    timestamp: pt.timestamp,
+                    cpuPercent: proc.cpuPercent,
                     memoryBytes: proc.memoryBytes
                 )
-                seededByProc[proc.identity, default: []].append(pt)
+                seededByProc[proc.processIdentity, default: []].append(sample)
             }
         }
         history = seeded
@@ -1130,26 +1190,19 @@ public final class MonitorStore {
     }
 
     private func appendHistoryPoint(from snap: MonitorSnapshot) {
-        let cores = Double(max(1, snap.system.coreCount))
-        let topProc = snap.aiProcesses.max(by: { $0.cpuPercent < $1.cpuPercent })
-        let point = HistoryPoint(
-            timestamp: snap.timestamp,
-            systemCPUPercent: snap.system.cpuTotalPercent,
-            aiSelfCPUPercent: min(100, snap.aiSelfCPUPercent / cores),
-            aiSpawnedCPUPercent: min(100, snap.aiSpawnedCPUPercent / cores),
-            systemUsedMemoryBytes: snap.system.usedMemoryBytes,
-            aiSelfMemoryBytes: snap.aiSelfMemoryBytes,
-            aiSpawnedMemoryBytes: snap.aiSpawnedMemoryBytes,
-            aiDiskBytesPerSec: snap.aiTotalDiskBytesPerSec,
-            topCulpritName: topProc.map { presentation(for: $0).title.components(separatedBy: " · ").first ?? $0.name },
-            topCulpritAgent: topProc?.agentKind?.shortName,
-            gpuUtilizationPercent: snap.system.gpuUtilizationPercent
-        )
         let isFirstColdLivePoint = !snap.isDemoData && history.isEmpty && snap.system.cpuTotalPercent == 0
         if isFirstColdLivePoint { return }
-        history.append(point)
-        if history.count > maxHistoryPoints {
-            history.removeFirst(history.count - maxHistoryPoints)
+
+        let point = HistoryPointBuilder.build(
+            from: snap,
+            titleResolver: { [self] proc in
+                self.presentation(for: proc).title
+            }
+        )
+        HistoryRetention.append(point, to: &history)
+
+        if !snap.isDemoData && Date().timeIntervalSince(lastRollingCheckpointAt) >= 30 {
+            checkpointRollingHistoryNow()
         }
     }
 
@@ -1275,6 +1328,322 @@ public final class MonitorStore {
         let cutoff = last.timestamp.addingTimeInterval(-telemetryWindow.seconds)
         let slice = history.filter { $0.timestamp >= cutoff }
         return slice.count >= 2 ? slice : Array(history.suffix(min(history.count, 40)))
+    }
+
+    /// Downsampled slice for compact Overview sidebar sparklines so Swift Charts renders in <2ms even at 30m.
+    public var overviewSparklineHistory: [HistoryPoint] {
+        HistoryAnalyzer.downsampleForCharts(filteredHistory, maxPoints: 96)
+    }
+
+    /// Active points displayed in the dedicated History tab (either a loaded saved recording or the live rolling window).
+    public var activeHistoryPoints: [HistoryPoint] {
+        if let archive = loadedHistoryArchive {
+            return archive.points
+        }
+        guard let last = history.last else { return history }
+        let cutoff = last.timestamp.addingTimeInterval(-telemetryWindow.seconds)
+        let slice = history.filter { $0.timestamp >= cutoff }
+        return slice.isEmpty ? history : slice
+    }
+
+    public var activeHistoryTotalMemoryBytes: UInt64 {
+        if let archive = loadedHistoryArchive, archive.totalMemoryBytes > 0 {
+            return archive.totalMemoryBytes
+        }
+        return snapshot.system.totalMemoryBytes
+    }
+
+    public var activeHistorySummary: HistoryWindowSummary {
+        HistoryAnalyzer.summarize(activeHistoryPoints)
+    }
+
+    public var activeHistoryEvents: [HistoricalActivityEvent] {
+        if let archive = loadedHistoryArchive {
+            return archive.events
+        }
+        guard let start = activeHistoryPoints.first?.timestamp else { return [] }
+        return recentEvents
+            .filter { $0.timestamp >= start }
+            .map {
+                HistoricalActivityEvent(
+                    id: $0.id,
+                    timestamp: $0.timestamp,
+                    kind: $0.kind.rawValue,
+                    title: $0.title,
+                    detail: $0.detail
+                )
+            }
+    }
+
+    /// Resolves the currently pinned/selected `HistoryPoint` (nearest sample to `historySelectedTimestamp`, or latest sample).
+    public var selectedHistoryPoint: HistoryPoint? {
+        let pts = activeHistoryPoints
+        guard !pts.isEmpty else { return nil }
+        guard let target = historySelectedTimestamp else { return pts.last }
+        return nearestHistoryPoint(to: target, in: pts)
+    }
+
+    public func nearestHistoryPoint(to target: Date, in points: [HistoryPoint]) -> HistoryPoint? {
+        guard !points.isEmpty else { return nil }
+        var lo = 0
+        var hi = points.count - 1
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if points[mid].timestamp < target {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        let cand = points[lo]
+        if lo > 0 {
+            let prev = points[lo - 1]
+            if abs(prev.timestamp.timeIntervalSince(target)) <= abs(cand.timestamp.timeIntervalSince(target)) {
+                return prev
+            }
+        }
+        return cand
+    }
+
+    public func selectHistoryMoment(_ timestamp: Date?, clearCulprit: Bool = false) {
+        historySelectedTimestamp = timestamp
+        if clearCulprit {
+            historySelectedOwnerID = nil
+            historySelectedProcessID = nil
+        }
+    }
+
+    public func jumpToPeakCPUInHistory() {
+        guard let peak = activeHistorySummary.peakCPUPoint else { return }
+        historySelectedTimestamp = peak.timestamp
+        if let topOwner = peak.owners.max(by: { $0.cpuPercent < $1.cpuPercent }) {
+            historySelectedOwnerID = topOwner.id
+        }
+        historySelectedProcessID = nil
+    }
+
+    public func jumpToPeakRAMInHistory() {
+        guard let peak = activeHistorySummary.peakRAMPoint else { return }
+        historySelectedTimestamp = peak.timestamp
+        if let topOwner = peak.owners.max(by: { $0.totalMemoryBytes < $1.totalMemoryBytes }) {
+            historySelectedOwnerID = topOwner.id
+        }
+        historySelectedProcessID = nil
+    }
+
+    // MARK: - Save, Load & Export History
+
+    public func buildHistoryArchive(
+        name: String? = nil,
+        note: String? = nil,
+        useFullBuffer: Bool = true
+    ) -> SavedHistoryArchive {
+        if let loaded = loadedHistoryArchive {
+            let customName = (name?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+            let customNote = (note?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+            return SavedHistoryArchive(
+                id: UUID(),
+                name: customName ?? loaded.name,
+                note: customNote ?? loaded.note,
+                savedAt: Date(),
+                windowDurationSeconds: loaded.windowDurationSeconds,
+                chipName: loaded.chipName,
+                coreCount: loaded.coreCount,
+                totalMemoryBytes: loaded.totalMemoryBytes,
+                isDemoData: loaded.isDemoData,
+                points: loaded.points,
+                events: loaded.events
+            )
+        }
+
+        let pts = useFullBuffer ? history : activeHistoryPoints
+        let now = Date()
+        let df = DateFormatter()
+        df.dateFormat = "MMM d, HH:mm"
+        let spanMinutes: Int = {
+            guard let first = pts.first?.timestamp, let last = pts.last?.timestamp else { return 0 }
+            return max(1, Int((last.timeIntervalSince(first) / 60.0).rounded()))
+        }()
+        let defaultName = spanMinutes > 0
+            ? "\(df.string(from: now)) (\(spanMinutes)m)"
+            : "Snapshot · \(df.string(from: now))"
+        let cleanName = (name?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? defaultName
+        let cleanNote = (note?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+
+        let cutoff = pts.first?.timestamp ?? now.addingTimeInterval(-HistoryRetention.maxRetentionSeconds)
+        let evs = recentEvents
+            .filter { $0.timestamp >= cutoff }
+            .map {
+                HistoricalActivityEvent(
+                    id: $0.id,
+                    timestamp: $0.timestamp,
+                    kind: $0.kind.rawValue,
+                    title: $0.title,
+                    detail: $0.detail
+                )
+            }
+
+        return SavedHistoryArchive(
+            name: cleanName,
+            note: cleanNote,
+            savedAt: now,
+            windowDurationSeconds: useFullBuffer ? HistoryRetention.maxRetentionSeconds : telemetryWindow.seconds,
+            chipName: snapshot.system.chipName,
+            coreCount: snapshot.system.coreCount,
+            totalMemoryBytes: snapshot.system.totalMemoryBytes,
+            isDemoData: snapshot.isDemoData,
+            points: pts,
+            events: evs
+        )
+    }
+
+    public func saveHistoryToLibrary(
+        name: String? = nil,
+        note: String? = nil,
+        useFullBuffer: Bool = true
+    ) {
+        let archive = buildHistoryArchive(name: name, note: note, useFullBuffer: useFullBuffer)
+        guard !archive.points.isEmpty else {
+            showToast("No history samples collected yet")
+            return
+        }
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let summary = try await self.historyStorage.saveArchive(archive)
+                self.savedHistorySummaries = await self.historyStorage.listSavedArchives()
+                self.showToast("Saved \"\(summary.name)\"")
+            } catch {
+                self.showToast("Failed to save history: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    public func loadSavedArchiveFromLibrary(id: UUID) {
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let archive = try await self.historyStorage.loadArchive(id: id)
+                self.loadedHistoryArchive = archive
+                self.selectedTab = .history
+                let summary = HistoryAnalyzer.summarize(archive.points)
+                self.historySelectedTimestamp = summary.peakCPUPoint?.timestamp ?? archive.points.last?.timestamp
+                self.historySelectedOwnerID = summary.peakCPUPoint?.owners.first?.id
+                self.historySelectedProcessID = nil
+                self.showToast("Loaded \"\(archive.name)\"")
+            } catch {
+                self.showToast("Could not load recording: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    public func deleteSavedArchiveFromLibrary(id: UUID) {
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await self.historyStorage.deleteArchive(id: id)
+                if self.loadedHistoryArchive?.id == id {
+                    self.loadedHistoryArchive = nil
+                    self.historySelectedTimestamp = nil
+                    self.historySelectedOwnerID = nil
+                    self.historySelectedProcessID = nil
+                }
+                self.savedHistorySummaries = await self.historyStorage.listSavedArchives()
+                self.showToast("Deleted saved recording")
+            } catch {
+                self.showToast("Failed to delete recording")
+            }
+        }
+    }
+
+    public func returnToLiveHistory() {
+        loadedHistoryArchive = nil
+        historySelectedTimestamp = nil
+        historySelectedOwnerID = nil
+        historySelectedProcessID = nil
+    }
+
+    public func revealSavedHistoryFolder() {
+        let dir = historyStorage.savedHistoryDirectoryURL()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        NSWorkspace.shared.activateFileViewerSelecting([dir])
+    }
+
+    public func exportHistoryToDisk(
+        format: HistoryExportFormat,
+        name: String? = nil,
+        note: String? = nil,
+        useFullBuffer: Bool = true
+    ) {
+        let archive = buildHistoryArchive(name: name, note: note, useFullBuffer: useFullBuffer)
+        guard !archive.points.isEmpty else {
+            showToast("No history samples collected yet")
+            return
+        }
+
+        let df = DateFormatter()
+        df.dateFormat = "yyyy-MM-dd-HHmm"
+        let stamp = df.string(from: archive.savedAt)
+
+        let panel = NSSavePanel()
+        panel.canCreateDirectories = true
+        panel.isExtensionHidden = false
+        switch format {
+        case .json:
+            panel.title = "Save History Recording"
+            panel.nameFieldStringValue = "WhatsUp-History-\(stamp).json"
+            panel.allowedContentTypes = [.json]
+        case .markdown:
+            panel.title = "Export History Report (Markdown)"
+            panel.nameFieldStringValue = "WhatsUp-History-\(stamp).md"
+            panel.allowedContentTypes = [UTType(filenameExtension: "md") ?? .plainText]
+        case .csv:
+            panel.title = "Export History Timeline (CSV)"
+            panel.nameFieldStringValue = "WhatsUp-History-\(stamp).csv"
+            panel.allowedContentTypes = [.commaSeparatedText]
+        }
+
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+
+        do {
+            let data: Data
+            switch format {
+            case .json:
+                data = try HistoryExporter.encodeJSON(archive)
+            case .markdown:
+                data = Data(HistoryExporter.exportMarkdown(archive).utf8)
+            case .csv:
+                data = Data(HistoryExporter.exportCSV(archive).utf8)
+            }
+            try data.write(to: url, options: [.atomic])
+            showToast("Saved \(url.lastPathComponent)")
+        } catch {
+            showToast("Export failed: \(error.localizedDescription)")
+        }
+    }
+
+    public func openHistoryFileFromDisk() {
+        let panel = NSOpenPanel()
+        panel.title = "Open WhatsUp History Recording"
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.allowedContentTypes = [.json]
+
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+
+        do {
+            let data = try Data(contentsOf: url)
+            let archive = try HistoryExporter.decodeJSON(data)
+            loadedHistoryArchive = archive
+            selectedTab = .history
+            let summary = HistoryAnalyzer.summarize(archive.points)
+            historySelectedTimestamp = summary.peakCPUPoint?.timestamp ?? archive.points.last?.timestamp
+            historySelectedOwnerID = summary.peakCPUPoint?.owners.first?.id
+            historySelectedProcessID = nil
+            showToast("Opened \(url.lastPathComponent)")
+        } catch {
+            showToast("Invalid history file: \(error.localizedDescription)")
+        }
     }
 
     public func combinedHistory(for processes: [MonitoredProcess]) -> [ProcessHistoryPoint] {

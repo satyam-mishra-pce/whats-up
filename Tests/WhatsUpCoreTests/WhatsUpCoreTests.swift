@@ -807,3 +807,183 @@ struct ReliabilityAndWatchdogTests {
         #expect(MetricFormat.uptime(since: nil) == "—")
     }
 }
+
+@Suite("30-Minute Telemetry History, Attribution & Export")
+struct HistoryTelemetryTests {
+    @Test("HistoryPointBuilder attributes harnesses, agents, orphans, and processes without double-counting")
+    func buildsAttributedHistoryPoint() {
+        let snap = DemoSnapshotGenerator.makeSnapshot(tick: 4, baseSystem: .placeholder)
+        let pt = HistoryPointBuilder.build(from: snap)
+
+        #expect(pt.aiProcessCount == snap.aiProcesses.count)
+        #expect(pt.orphanCount == snap.orphanedProcesses.count)
+        #expect(!pt.owners.isEmpty)
+        #expect(!pt.processes.isEmpty)
+
+        // Owner memory sum must reconcile cleanly with total AI memory (zero double-counting)
+        let ownerMemSum = pt.owners.reduce(UInt64(0)) { $0 &+ $1.totalMemoryBytes }
+        #expect(ownerMemSum == pt.aiTotalMemoryBytes)
+
+        // Owner process count sum must match total AI process count
+        let ownerProcSum = pt.owners.reduce(0) { $0 + $1.processCount }
+        #expect(ownerProcSum == snap.aiProcesses.count)
+
+        // Herdr should list Claude Code & Pi as nested agents
+        let herdrOwner = pt.owners.first { $0.agentKind == .herdr }
+        #expect(herdrOwner != nil)
+        #expect(herdrOwner?.agentNames.contains("Claude Code") == true)
+        #expect(herdrOwner?.agentNames.contains("Pi") == true)
+
+        // Orphan group should be isolated
+        let orphanOwner = pt.owners.first { $0.isOrphanGroup }
+        #expect(orphanOwner != nil)
+    }
+
+    @Test("HistoryRetention retains up to 30 minutes and preserves peaks during compaction")
+    func retainsThirtyMinutesAndPreservesPeaks() {
+        let start = Date(timeIntervalSince1970: 1_766_100_000)
+        var points: [HistoryPoint] = []
+
+        // Simulate 40 minutes of 1-second samples (2,400 samples > 30m and > 1,800 maxPoints)
+        // Inject a sharp 88% CPU spike at minute 20 (which is 20m before end, inside the 30m window!)
+        let spikeIndex = 1200
+        for i in 0..<2400 {
+            let isSpike = (i == spikeIndex)
+            let pt = HistoryPoint(
+                timestamp: start.addingTimeInterval(Double(i)),
+                systemCPUPercent: isSpike ? 92.0 : 18.0,
+                aiSelfCPUPercent: isSpike ? 10.0 : 4.0,
+                aiSpawnedCPUPercent: isSpike ? 78.0 : 6.0,
+                systemUsedMemoryBytes: 12_000_000_000,
+                systemTotalMemoryBytes: 32_000_000_000,
+                aiSelfMemoryBytes: 1_000_000_000,
+                aiSpawnedMemoryBytes: isSpike ? 6_000_000_000 : 2_000_000_000,
+                aiDiskBytesPerSec: 0,
+                topCulpritName: isSpike ? "cargo test" : "node",
+                topCulpritAgent: isSpike ? "Codex" : "Claude"
+            )
+            HistoryRetention.append(pt, to: &points)
+        }
+
+        // Oldest point must be within 30 minutes of latest point
+        let span = points.last!.timestamp.timeIntervalSince(points.first!.timestamp)
+        #expect(span <= HistoryRetention.maxRetentionSeconds + 1.0)
+        #expect(span >= 29 * 60)
+        #expect(points.count <= HistoryRetention.maxRetainedPoints)
+
+        // The 88% CPU spike inside the 30m window MUST be preserved!
+        let maxCPU = points.map(\.aiTotalCPUPercent).max() ?? 0
+        #expect(maxCPU >= 87.5)
+    }
+
+    @Test("Demo 30m history, analyzer summary, spike detection, and JSON/Markdown/CSV export round-trip")
+    func demoHistoryAnalysisAndExportRoundTrip() throws {
+        let now = Date(timeIntervalSince1970: 1_766_200_000)
+        let demoPoints = DemoSnapshotGenerator.makeDemoHistory(now: now, baseSystem: .placeholder)
+        #expect(demoPoints.count >= 180)
+
+        let summary = HistoryAnalyzer.summarize(demoPoints)
+        #expect(summary.sampleCount == demoPoints.count)
+        #expect(summary.spanSeconds >= 29 * 60)
+        #expect(summary.peakCPUPoint != nil)
+        #expect(summary.peakRAMPoint != nil)
+        #expect(!summary.ownerAggregates.isEmpty)
+        #expect(!summary.spikes.isEmpty)
+
+        // Downsampler must preserve peak CPU/RAM while reducing point count
+        let downsampled = HistoryAnalyzer.downsampleForCharts(demoPoints, maxPoints: 60)
+        #expect(downsampled.count <= 60)
+        #expect(downsampled.first?.timestamp == demoPoints.first?.timestamp)
+        #expect(downsampled.last?.timestamp == demoPoints.last?.timestamp)
+
+        let archive = SavedHistoryArchive(
+            name: "Incident 30m Test",
+            note: "Testing spike attribution",
+            savedAt: now,
+            windowDurationSeconds: HistoryRetention.maxRetentionSeconds,
+            chipName: "Apple M4 Max",
+            coreCount: 16,
+            totalMemoryBytes: 36 * 1_073_741_824,
+            isDemoData: true,
+            points: demoPoints,
+            events: [
+                HistoricalActivityEvent(timestamp: now.addingTimeInterval(-300), kind: "Orphan", title: "vite detached", detail: "Claude Code exited")
+            ]
+        )
+
+        // JSON encode + decode round-trip
+        let jsonData = try HistoryExporter.encodeJSON(archive)
+        let decoded = try HistoryExporter.decodeJSON(jsonData)
+        #expect(decoded.id == archive.id)
+        #expect(decoded.name == "Incident 30m Test")
+        #expect(decoded.note == "Testing spike attribution")
+        #expect(decoded.points.count == demoPoints.count)
+        #expect(decoded.events.count == 1)
+
+        // Markdown report includes key attribution sections
+        let md = HistoryExporter.exportMarkdown(archive)
+        #expect(md.contains("# WhatsUp Telemetry History Report"))
+        #expect(md.contains("## Attribution by Harness & Agent"))
+        #expect(md.contains("## Notable Spikes & Peaks"))
+        #expect(md.contains("Incident 30m Test"))
+
+        // CSV includes header + one row per sample
+        let csv = HistoryExporter.exportCSV(archive)
+        let lines = csv.split(separator: "\n")
+        #expect(lines.count == demoPoints.count + 1)
+        #expect(lines.first?.contains("top_owner") == true)
+    }
+
+    @Test("HistoryLibraryStorage saves, lists, loads, deletes archives and restores rolling 30m history")
+    func libraryStorageLifecycle() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("WhatsUpHistoryTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let storage = HistoryLibraryStorage(baseDirectory: tempDir)
+        let now = Date()
+        let demoPoints = DemoSnapshotGenerator.makeDemoHistory(now: now, baseSystem: .placeholder)
+
+        // Rolling history save & restore
+        try await storage.saveRollingHistory(demoPoints)
+        let restored = await storage.loadRollingHistory(maxAgeSeconds: HistoryRetention.maxRetentionSeconds, now: now)
+        #expect(restored.count == demoPoints.count)
+
+        // Expired rolling history (>30m old) should be pruned on restore
+        let staleRestored = await storage.loadRollingHistory(
+            maxAgeSeconds: HistoryRetention.maxRetentionSeconds,
+            now: now.addingTimeInterval(40 * 60)
+        )
+        #expect(staleRestored.isEmpty)
+
+        // Archive save, list, load, delete
+        let archive = SavedHistoryArchive(
+            name: "Build Spike",
+            note: "Cargo + Ollama spike",
+            savedAt: now,
+            windowDurationSeconds: HistoryRetention.maxRetentionSeconds,
+            chipName: "Apple M4 Max",
+            coreCount: 16,
+            totalMemoryBytes: 36 * 1_073_741_824,
+            isDemoData: true,
+            points: Array(demoPoints.suffix(40)),
+            events: []
+        )
+
+        let summary = try await storage.saveArchive(archive)
+        #expect(summary.name == "Build Spike")
+        #expect(summary.sampleCount == 40)
+
+        let list = await storage.listSavedArchives()
+        #expect(list.count == 1)
+        #expect(list.first?.id == archive.id)
+
+        let loaded = try await storage.loadArchive(id: archive.id)
+        #expect(loaded.points.count == 40)
+        #expect(loaded.note == "Cargo + Ollama spike")
+
+        try await storage.deleteArchive(id: archive.id)
+        let listAfterDelete = await storage.listSavedArchives()
+        #expect(listAfterDelete.isEmpty)
+    }
+}

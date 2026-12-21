@@ -92,6 +92,50 @@ struct CommandPaletteView: View {
 
         // Utilities
         out.append(PaletteItem(
+            id: "act-save-history",
+            title: "Save 30-Minute History Snapshot",
+            subtitle: "Save rolling CPU, RAM, harness & process history to library",
+            symbol: "tray.and.arrow.down",
+            tint: Palette.cpu,
+            shortcut: "⌘⇧S"
+        ) {
+            store.saveHistoryToLibrary(useFullBuffer: true)
+        })
+
+        out.append(PaletteItem(
+            id: "act-export-history-json",
+            title: "Export History Recording (.json)…",
+            subtitle: "Save reloadable 30m telemetry archive to disk",
+            symbol: "square.and.arrow.up",
+            tint: .secondary,
+            shortcut: nil
+        ) {
+            store.exportHistoryToDisk(format: .json, useFullBuffer: true)
+        })
+
+        out.append(PaletteItem(
+            id: "act-export-history-md",
+            title: "Export History Report (Markdown)…",
+            subtitle: "Save peak CPU/RAM & culprit attribution summary",
+            symbol: "doc.text",
+            tint: .secondary,
+            shortcut: nil
+        ) {
+            store.exportHistoryToDisk(format: .markdown, useFullBuffer: true)
+        })
+
+        out.append(PaletteItem(
+            id: "act-open-history",
+            title: "Open Saved History File…",
+            subtitle: "Inspect a previously exported .json recording in History",
+            symbol: "clock.arrow.trianglehead.counterclockwise.rotate.90",
+            tint: .secondary,
+            shortcut: "⌘⇧O"
+        ) {
+            store.openHistoryFileFromDisk()
+        })
+
+        out.append(PaletteItem(
             id: "act-copy-diag",
             title: "Copy Diagnostic Report (Markdown)",
             subtitle: "Secret-free summary of AI CPU, RAM, and processes",

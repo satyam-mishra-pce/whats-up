@@ -952,8 +952,8 @@ public struct SystemMetricsSnapshot: Sendable, Hashable {
     )
 }
 
-public struct HistoryPoint: Identifiable, Sendable, Hashable {
-    public let id: Date
+public struct HistoryPoint: Identifiable, Sendable, Hashable, Codable {
+    public var id: Date { timestamp }
     public let timestamp: Date
     /// Normalized 0...100 system-wide CPU %
     public let systemCPUPercent: Double
@@ -963,12 +963,23 @@ public struct HistoryPoint: Identifiable, Sendable, Hashable {
     public let aiSpawnedCPUPercent: Double
 
     public let systemUsedMemoryBytes: UInt64
+    public let systemTotalMemoryBytes: UInt64
     public let aiSelfMemoryBytes: UInt64
     public let aiSpawnedMemoryBytes: UInt64
+    public let swapUsedBytes: UInt64
+    public let memoryPressureLevel: MemoryPressureLevel
+    public let thermalLevel: ThermalLevel
     public let aiDiskBytesPerSec: Double
     public let topCulpritName: String?
     public let topCulpritAgent: String?
     public let gpuUtilizationPercent: Double?
+    public let activeAgentCount: Int
+    public let aiProcessCount: Int
+    public let orphanCount: Int
+    /// Rolled-up Harness / Agent / Local LLM / Orphan attribution active at this timestamp.
+    public let owners: [HistoricalOwnerSample]
+    /// Top contributing AI processes active at this timestamp.
+    public let processes: [HistoricalProcessSample]
 
     public var aiTotalCPUPercent: Double { aiSelfCPUPercent + aiSpawnedCPUPercent }
     public var aiTotalMemoryBytes: UInt64 { aiSelfMemoryBytes + aiSpawnedMemoryBytes }
@@ -979,25 +990,42 @@ public struct HistoryPoint: Identifiable, Sendable, Hashable {
         aiSelfCPUPercent: Double,
         aiSpawnedCPUPercent: Double,
         systemUsedMemoryBytes: UInt64,
+        systemTotalMemoryBytes: UInt64 = 0,
         aiSelfMemoryBytes: UInt64,
         aiSpawnedMemoryBytes: UInt64,
+        swapUsedBytes: UInt64 = 0,
+        memoryPressureLevel: MemoryPressureLevel = .normal,
+        thermalLevel: ThermalLevel = .nominal,
         aiDiskBytesPerSec: Double,
         topCulpritName: String? = nil,
         topCulpritAgent: String? = nil,
-        gpuUtilizationPercent: Double? = nil
+        gpuUtilizationPercent: Double? = nil,
+        activeAgentCount: Int = 0,
+        aiProcessCount: Int = 0,
+        orphanCount: Int = 0,
+        owners: [HistoricalOwnerSample] = [],
+        processes: [HistoricalProcessSample] = []
     ) {
-        self.id = timestamp
         self.timestamp = timestamp
         self.systemCPUPercent = systemCPUPercent
         self.aiSelfCPUPercent = aiSelfCPUPercent
         self.aiSpawnedCPUPercent = aiSpawnedCPUPercent
         self.systemUsedMemoryBytes = systemUsedMemoryBytes
+        self.systemTotalMemoryBytes = systemTotalMemoryBytes
         self.aiSelfMemoryBytes = aiSelfMemoryBytes
         self.aiSpawnedMemoryBytes = aiSpawnedMemoryBytes
+        self.swapUsedBytes = swapUsedBytes
+        self.memoryPressureLevel = memoryPressureLevel
+        self.thermalLevel = thermalLevel
         self.aiDiskBytesPerSec = aiDiskBytesPerSec
         self.topCulpritName = topCulpritName
         self.topCulpritAgent = topCulpritAgent
         self.gpuUtilizationPercent = gpuUtilizationPercent
+        self.activeAgentCount = activeAgentCount
+        self.aiProcessCount = aiProcessCount
+        self.orphanCount = orphanCount
+        self.owners = owners
+        self.processes = processes
     }
 }
 

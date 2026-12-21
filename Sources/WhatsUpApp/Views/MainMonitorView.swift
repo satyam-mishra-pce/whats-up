@@ -52,7 +52,9 @@ struct MainMonitorView: View {
                             .fill(Color.primary.opacity(0.10))
                             .frame(height: 0.5)
 
-                        if store.selectedTab == .ports {
+                        if store.selectedTab == .history {
+                            HistoryTimelineView(store: store)
+                        } else if store.selectedTab == .ports {
                             portsTableView
                         } else {
                             tableSection
@@ -75,7 +77,7 @@ struct MainMonitorView: View {
                                     .glassCapsule()
                                     .transition(.move(edge: .bottom).combined(with: .opacity))
                             }
-                            if store.showBottomStatusBar {
+                            if store.showBottomStatusBar && store.selectedTab != .history {
                                 bottomStatusBar
                             }
                         }
@@ -157,6 +159,26 @@ struct MainMonitorView: View {
                 store.clearMultiSelect()
                 return .handled
             }
+            if store.selectedTab == .history {
+                if store.historySelectedProcessID != nil {
+                    withAnimation(Motion.resolved(Motion.snappy)) {
+                        store.historySelectedProcessID = nil
+                    }
+                    return .handled
+                }
+                if store.historySelectedOwnerID != nil {
+                    withAnimation(Motion.resolved(Motion.snappy)) {
+                        store.historySelectedOwnerID = nil
+                    }
+                    return .handled
+                }
+                if store.historySelectedTimestamp != nil {
+                    withAnimation(Motion.resolved(Motion.snappy)) {
+                        store.selectHistoryMoment(nil, clearCulprit: true)
+                    }
+                    return .handled
+                }
+            }
             if store.inspectorTarget != nil {
                 withAnimation(Motion.resolved(Motion.smooth)) {
                     store.popInspector()
@@ -237,7 +259,7 @@ struct MainMonitorView: View {
             Spacer(minLength: 8)
 
             nativeLensPicker
-                .frame(width: 404, height: toolbarControlHeight)
+                .frame(width: 468, height: toolbarControlHeight)
 
             Spacer(minLength: 8)
 
@@ -308,6 +330,7 @@ struct MainMonitorView: View {
     }
 
     private var activeToolbarSelection: ActiveToolbarSelection? {
+        if store.selectedTab == .history { return nil }
         if !store.selectedProcessIDs.isEmpty {
             let procs = store.selectedMultiProcesses
             if !procs.isEmpty {
@@ -846,6 +869,7 @@ struct MainMonitorView: View {
     // MARK: - Liquid Glass Category Scope & Status Strip
 
     private var shouldShowScopeStrip: Bool {
+        if store.selectedTab == .history { return false }
         if store.selectedTab == .processes && store.categoryCounts.count > 1 { return true }
         if !store.snapshot.orphanedProcesses.isEmpty { return true }
         if store.frozenCount > 0 { return true }
@@ -1559,7 +1583,7 @@ struct MainMonitorView: View {
         case .processes, .ports:
             primaryColumn = .name
             label = "Process"
-        case .agents:
+        case .agents, .history:
             primaryColumn = .agent
             label = "Harness / Agent"
         case .projects:
@@ -2395,6 +2419,9 @@ struct MainMonitorView: View {
                     }
                 }
             }
+
+        case .history:
+            break
         }
 
         return out
@@ -2712,6 +2739,24 @@ private struct ToolbarOverflowMenu: View {
                         store.hiddenColumns.removeAll()
                     }
                 }
+            }
+            Divider()
+            Button("Save 30m History Snapshot (⌘⇧S)") {
+                store.saveHistoryToLibrary(useFullBuffer: true)
+            }
+            Menu("Export History…") {
+                Button("JSON Recording (.json)…") {
+                    store.exportHistoryToDisk(format: .json, useFullBuffer: true)
+                }
+                Button("Markdown Report (.md)…") {
+                    store.exportHistoryToDisk(format: .markdown, useFullBuffer: true)
+                }
+                Button("CSV Timeline (.csv)…") {
+                    store.exportHistoryToDisk(format: .csv, useFullBuffer: true)
+                }
+            }
+            Button("Open Saved History… (⌘⇧O)") {
+                store.openHistoryFileFromDisk()
             }
             Divider()
             Button("Copy Diagnostic Report (⌘⇧C)") {

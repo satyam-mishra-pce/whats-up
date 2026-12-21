@@ -1,5 +1,6 @@
 import AppKit
 import ImageIO
+import ScreenCaptureKit
 import SwiftUI
 import WhatsUpCore
 
@@ -147,7 +148,54 @@ enum ScreenshotCaptureHarness {
             outputPath: "\(outputDir)/screenshot-5-popover-agents-light.png"
         )
 
-        print("Done! All 5 real Liquid Glass screenshots saved to \(outputDir)")
+        // 6. Main App UI (Dark Mode) — 30m History Timeline + Peak CPU Attribution
+        store.sidebarWidth = 352
+        store.selectedTab = .history
+        store.telemetryWindow = .thirtyMin
+        store.historyBreakdownMode = .owners
+        store.jumpToPeakCPUInHistory()
+
+        await captureMainWindow(
+            index: 6,
+            label: "App UI — 30m History & Peak Attribution (Dark)",
+            store: store,
+            appearance: .darkAqua,
+            outputPath: "\(outputDir)/screenshot-6-history-dark.png"
+        )
+
+        // 7. Main App UI (Light Mode) — 30m History Processes + Process Moment Detail
+        store.selectedTab = .history
+        store.telemetryWindow = .thirtyMin
+        store.historyBreakdownMode = .processes
+        store.jumpToPeakRAMInHistory()
+        if let topProc = store.selectedHistoryPoint?.processes.max(by: { $0.memoryBytes < $1.memoryBytes }) {
+            store.historySelectedProcessID = topProc.id
+        }
+
+        await captureMainWindow(
+            index: 7,
+            label: "App UI — 30m History Processes (Light)",
+            store: store,
+            appearance: .aqua,
+            outputPath: "\(outputDir)/screenshot-7-history-light.png"
+        )
+
+        // 8. Main App UI (Dark Mode) — 30m History Window Summary + Moment Overview
+        store.selectedTab = .history
+        store.telemetryWindow = .thirtyMin
+        store.historyBreakdownMode = .summary
+        store.historySelectedProcessID = nil
+        store.historySelectedOwnerID = nil
+
+        await captureMainWindow(
+            index: 8,
+            label: "App UI — 30m History Window Summary (Dark)",
+            store: store,
+            appearance: .darkAqua,
+            outputPath: "\(outputDir)/screenshot-8-history-summary-dark.png"
+        )
+
+        print("Done! All 8 real Liquid Glass screenshots saved to \(outputDir)")
     }
 
     private static func captureMainWindow(
@@ -220,7 +268,7 @@ enum ScreenshotCaptureHarness {
         appWin.makeFirstResponder(nil)
         try? await Task.sleep(for: .milliseconds(450))
 
-        await captureOrWait(index: index, label: label, rect: canvasRect, outputPath: outputPath)
+        await captureOrWait(index: index, label: label, rect: canvasRect, window: appWin, outputPath: outputPath)
 
         appWin.orderOut(nil)
         backdrop.orderOut(nil)
@@ -312,19 +360,52 @@ enum ScreenshotCaptureHarness {
         }
         try? await Task.sleep(for: .milliseconds(500))
 
-        await captureOrWait(index: index, label: label, rect: canvasRect, outputPath: outputPath)
+        await captureOrWait(index: index, label: label, rect: canvasRect, window: popover.contentViewController?.view.window, outputPath: outputPath)
 
         popover.close()
         backdrop.orderOut(nil)
         try? await Task.sleep(for: .milliseconds(200))
     }
 
-    private static func captureOrWait(index: Int, label: String, rect: NSRect, outputPath: String) async {
+    private static func captureOrWait(index: Int, label: String, rect: NSRect, window: NSWindow? = nil, outputPath: String) async {
         if isManualMode {
-            print("[\(index)/5] Showing: \(label) — press Enter in terminal after taking your screenshot...")
+            print("[\(index)] Showing: \(label) — press Enter in terminal after taking your screenshot...")
             fflush(stdout)
             _ = readLine()
             return
+        }
+
+        // Self-capture via ScreenCaptureKit (`SCShareableContent.currentProcess`) — preserves native
+        // macOS 26 Liquid Glass, Retina resolution, and traffic lights without needing Screen Recording permission.
+        if let win = window {
+            do {
+                let content = try await SCShareableContent.currentProcess
+                let targetID = CGWindowID(win.windowNumber)
+                if let scWin = content.windows.first(where: { $0.windowID == targetID }) {
+                    let filter = SCContentFilter(desktopIndependentWindow: scWin)
+                    let config = SCStreamConfiguration()
+                    let scale = Int(win.backingScaleFactor.rounded())
+                    config.width = Int(win.frame.width) * max(1, scale)
+                    config.height = Int(win.frame.height) * max(1, scale)
+                    config.ignoreShadowsSingleWindow = false
+                    config.showsCursor = false
+
+                    let image = try await SCScreenshotManager.captureImage(
+                        contentFilter: filter,
+                        configuration: config
+                    )
+                    if let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) {
+                        try png.write(to: URL(fileURLWithPath: outputPath))
+                        print("[\(index)] Saved real ScreenCaptureKit screenshot \(outputPath)")
+                        fflush(stdout)
+                        return
+                    }
+                } else {
+                    fputs("[\(index)] SCShareableContent.currentProcess did not find windowID \(targetID)\n", stderr)
+                }
+            } catch {
+                fputs("[\(index)] ScreenCaptureKit capture failed: \(error.localizedDescription)\n", stderr)
+            }
         }
 
         let primaryHeight = NSScreen.screens.first?.frame.height ?? 982

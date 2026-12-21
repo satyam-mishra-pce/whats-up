@@ -185,8 +185,14 @@ struct SettingsView: View {
                 LabeledContent("Chip", value: store.snapshot.system.chipName)
                 LabeledContent("Cores", value: "\(store.snapshot.system.coreCount)")
                 LabeledContent("Memory", value: MetricFormat.bytes(store.snapshot.system.totalMemoryBytes))
-                Button("Copy Diagnostic Snapshot (Markdown)") {
-                    store.copyToClipboard(store.exportDiagnosticMarkdown(), label: "Copied diagnostic report")
+                LabeledContent("Rolling History", value: "Up to 30m (\(store.history.count) samples · \(store.savedHistorySummaries.count) saved)")
+                HStack {
+                    Button("Copy Diagnostic Snapshot (Markdown)") {
+                        store.copyToClipboard(store.exportDiagnosticMarkdown(), label: "Copied diagnostic report")
+                    }
+                    Button("Reveal Saved History Folder") {
+                        store.revealSavedHistoryFolder()
+                    }
                 }
             }
         }

@@ -132,6 +132,23 @@ struct WhatsUpApp: App {
                     .keyboardShortcut("f", modifiers: [.command, .shift])
                 }
 
+                Button("Save 30m History Snapshot") {
+                    openMonitor()
+                    store.saveHistoryToLibrary(useFullBuffer: true)
+                }
+                .keyboardShortcut("s", modifiers: [.command, .shift])
+
+                Button("Export History Recording (.json)…") {
+                    openMonitor()
+                    store.exportHistoryToDisk(format: .json, useFullBuffer: true)
+                }
+
+                Button("Open Saved History…") {
+                    openMonitor()
+                    store.openHistoryFileFromDisk()
+                }
+                .keyboardShortcut("o", modifiers: [.command, .shift])
+
                 Button("Copy Diagnostic Report") {
                     store.copyToClipboard(store.exportDiagnosticMarkdown(), label: "Copied diagnostic report")
                 }

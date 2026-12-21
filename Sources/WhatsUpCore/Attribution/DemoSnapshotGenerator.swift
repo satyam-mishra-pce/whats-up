@@ -511,4 +511,155 @@ public enum DemoSnapshotGenerator {
             isDemoData: true
         )
     }
+
+    /// Generates a 30-minute synthetic history timeline with realistic past incidents
+    /// (e.g. Cargo build spike under T3 Code/Codex, Ollama + Next.js RAM surge under Herdr/Claude, Playwright burst under Pi).
+    public static func makeDemoHistory(
+        now: Date = Date(),
+        baseSystem: SystemMetricsSnapshot,
+        titleResolver: ((MonitoredProcess) -> String)? = nil
+    ) -> [HistoryPoint] {
+        // 180 points @ 10s intervals covering -30m...-10s, plus 6 points @ 1.5s for the last 9s
+        var offsets: [TimeInterval] = []
+        for step in stride(from: 180, through: 1, by: -1) {
+            offsets.append(-Double(step) * 10.0)
+        }
+        for step in stride(from: 6, through: 1, by: -1) {
+            offsets.append(-Double(step) * 1.5)
+        }
+
+        let cores = Double(max(1, baseSystem.coreCount))
+        var points: [HistoryPoint] = []
+        points.reserveCapacity(offsets.count)
+
+        for (idx, offset) in offsets.enumerated() {
+            let ts = now.addingTimeInterval(offset)
+            let minutesAgo = -offset / 60.0 // 30.0 -> 0.0
+            let baseSnap = makeSnapshot(tick: idx, baseSystem: baseSystem)
+
+            // Shape realistic multi-incident envelopes across the 30-minute span
+            let cargoSpike = gaussian(minutesAgo, center: 18.2, sigma: 1.45)        // Big CPU spike from T3 Code -> Codex -> cargo test
+            let ollamaSurge = gaussian(minutesAgo, center: 11.4, sigma: 2.1)        // Large RAM + CPU surge from Ollama + Claude next dev
+            let playwrightBurst = gaussian(minutesAgo, center: 4.8, sigma: 1.15)    // Playwright + Vitest burst in Herdr -> Pi & Claude
+            let cursorIndexSpike = gaussian(minutesAgo, center: 24.5, sigma: 1.3)   // Cursor IDE indexing burst early in window
+
+            // Smoothly blend multipliers to 1.0 as minutesAgo -> 0 so live demo ticks connect seamlessly
+            let liveBlend = min(1.0, max(0.0, 1.0 - (minutesAgo / 3.0)))
+            func lerpToOne(_ factor: Double) -> Double {
+                factor + (1.0 - factor) * liveBlend
+            }
+
+            let adjustedProcs: [MonitoredProcess] = baseSnap.allProcesses.map { proc in
+                var cpu = proc.cpuPercent
+                var mem = proc.memoryBytes
+                var diskR = proc.diskReadBytesPerSec
+                var diskW = proc.diskWriteBytesPerSec
+
+                if proc.name == "cargo" {
+                    let shapedCPU = max(4.0, (18.0 + cargoSpike * (cores * 42.0)))
+                    cpu = shapedCPU + (proc.cpuPercent - shapedCPU) * liveBlend
+                    mem = UInt64(Double(proc.memoryBytes) * lerpToOne(0.65 + cargoSpike * 1.35))
+                    diskR *= lerpToOne(0.4 + cargoSpike * 2.4)
+                    diskW *= lerpToOne(0.4 + cargoSpike * 2.2)
+                } else if proc.agentKind == .codex && proc.role == .agentCore {
+                    cpu = max(3.0, proc.cpuPercent * lerpToOne(0.6 + cargoSpike * 1.5))
+                } else if proc.agentKind == .ollama {
+                    cpu = max(6.0, proc.cpuPercent * lerpToOne(0.45 + ollamaSurge * 2.1))
+                    mem = UInt64(Double(proc.memoryBytes) * lerpToOne(0.62 + ollamaSurge * 0.72))
+                } else if proc.commandLine.contains("next dev") {
+                    cpu = max(5.0, proc.cpuPercent * lerpToOne(0.55 + ollamaSurge * 1.15 + playwrightBurst * 0.85))
+                    mem = UInt64(Double(proc.memoryBytes) * lerpToOne(0.78 + ollamaSurge * 0.65))
+                } else if proc.commandLine.contains("playwright") {
+                    cpu = max(2.0, proc.cpuPercent * lerpToOne(0.35 + playwrightBurst * 2.6))
+                    mem = UInt64(Double(proc.memoryBytes) * lerpToOne(0.55 + playwrightBurst * 1.1))
+                } else if proc.commandLine.contains("vitest") {
+                    cpu = max(2.0, proc.cpuPercent * lerpToOne(0.4 + playwrightBurst * 1.8))
+                    mem = UInt64(Double(proc.memoryBytes) * lerpToOne(0.7 + playwrightBurst * 0.6))
+                } else if proc.agentKind == .cursor {
+                    cpu = max(1.5, proc.cpuPercent * lerpToOne(0.7 + cursorIndexSpike * 3.8))
+                    mem = UInt64(Double(proc.memoryBytes) * lerpToOne(0.85 + cursorIndexSpike * 0.55))
+                }
+
+                return MonitoredProcess(
+                    identity: proc.identity,
+                    pid: proc.pid,
+                    ppid: proc.ppid,
+                    pgid: proc.pgid,
+                    name: proc.name,
+                    executablePath: proc.executablePath,
+                    commandLine: proc.commandLine,
+                    arguments: proc.arguments,
+                    workingDirectory: proc.workingDirectory,
+                    startDate: proc.startDate,
+                    role: proc.role,
+                    agentKind: proc.agentKind,
+                    agentRootIdentity: proc.agentRootIdentity,
+                    harnessKind: proc.harnessKind,
+                    harnessName: proc.harnessName,
+                    paneIdentifier: proc.paneIdentifier,
+                    sessionName: proc.sessionName,
+                    hostAppName: proc.hostAppName,
+                    model: proc.model,
+                    contextEnv: proc.contextEnv,
+                    lineage: proc.lineage,
+                    depthFromAgent: proc.depthFromAgent,
+                    cpuPercent: cpu,
+                    memoryBytes: mem,
+                    residentBytes: min(mem, proc.residentBytes),
+                    diskReadBytesPerSec: diskR,
+                    diskWriteBytesPerSec: diskW,
+                    threadCount: proc.threadCount,
+                    listeningPorts: proc.listeningPorts,
+                    isSuspended: proc.isSuspended
+                )
+            }
+
+            let aiTotalCPU = min(96.0, adjustedProcs.filter { $0.role.isAIRelated }.reduce(0.0) { $0 + ($1.cpuPercent / cores) })
+            let sysTotalCPU = min(99.0, aiTotalCPU + 5.0 + abs(sin(Double(idx) * 0.17)) * 4.5)
+            let aiMem = adjustedProcs.filter { $0.role.isAIRelated }.reduce(UInt64(0)) { $0 &+ $1.memoryBytes }
+            let totalMem = baseSnap.system.totalMemoryBytes
+            let usedMem = min(totalMem, max(aiMem &+ 2_400_000_000, baseSnap.system.usedMemoryBytes))
+            let ratio = totalMem > 0 ? Double(usedMem) / Double(totalMem) : 0
+            let pressure: MemoryPressureLevel = ratio >= 0.88 ? .critical : (ratio >= 0.78 ? .warn : .normal)
+            let thermal: ThermalLevel = sysTotalCPU >= 65 ? .fair : .nominal
+            let gpu = min(98.0, 14.0 + ollamaSurge * 64.0 + playwrightBurst * 18.0 + abs(cos(Double(idx) * 0.21)) * 6.0)
+
+            let sys = SystemMetricsSnapshot(
+                chipName: baseSnap.system.chipName,
+                coreCount: baseSnap.system.coreCount,
+                cpuUserPercent: sysTotalCPU * 0.78,
+                cpuSystemPercent: sysTotalCPU * 0.22,
+                cpuIdlePercent: max(0, 100.0 - sysTotalCPU),
+                totalMemoryBytes: totalMem,
+                activeMemoryBytes: usedMem > (baseSnap.system.wiredMemoryBytes &+ baseSnap.system.compressedMemoryBytes)
+                    ? usedMem - baseSnap.system.wiredMemoryBytes - baseSnap.system.compressedMemoryBytes
+                    : usedMem / 2,
+                wiredMemoryBytes: baseSnap.system.wiredMemoryBytes,
+                compressedMemoryBytes: baseSnap.system.compressedMemoryBytes,
+                freeMemoryBytes: totalMem > usedMem ? totalMem - usedMem : 0,
+                swapUsedBytes: ollamaSurge > 0.5 ? UInt64(ollamaSurge * 1_600_000_000) : baseSnap.system.swapUsedBytes,
+                memoryPressureLevel: pressure,
+                thermalLevel: thermal,
+                gpuUtilizationPercent: gpu
+            )
+
+            let syntheticSnap = MonitorSnapshot(
+                timestamp: ts,
+                system: sys,
+                allProcesses: adjustedProcs,
+                agentSessions: baseSnap.agentSessions,
+                modelSummaries: baseSnap.modelSummaries,
+                aiPorts: baseSnap.aiPorts,
+                isDemoData: true
+            )
+            points.append(HistoryPointBuilder.build(from: syntheticSnap, timestampOverride: ts, titleResolver: titleResolver))
+        }
+
+        return points
+    }
+
+    private static func gaussian(_ x: Double, center: Double, sigma: Double) -> Double {
+        let d = (x - center) / max(0.001, sigma)
+        return exp(-0.5 * d * d)
+    }
 }

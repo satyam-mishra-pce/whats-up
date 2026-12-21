@@ -8,6 +8,15 @@ struct RightPanelView: View {
     @Bindable var store: MonitorStore
 
     private var activeScreenKey: String {
+        if store.selectedTab == .history {
+            if let pid = store.historySelectedProcessID {
+                return "hist-proc-\(pid)"
+            }
+            if let oid = store.historySelectedOwnerID {
+                return "hist-owner-\(oid)"
+            }
+            return "hist-moment"
+        }
         switch store.inspectorTarget {
         case .process(let id):
             if store.snapshot.allProcesses.contains(where: { $0.identity == id }) {
@@ -53,58 +62,62 @@ struct RightPanelView: View {
 
     @ViewBuilder
     private var currentContent: some View {
-        switch store.inspectorTarget {
-        case .process(let id):
-            if let proc = store.snapshot.allProcesses.first(where: { $0.identity == id }) {
-                ProcessInspectorContent(store: store, process: proc)
-            } else {
+        if store.selectedTab == .history {
+            HistoryInspectorContent(store: store)
+        } else {
+            switch store.inspectorTarget {
+            case .process(let id):
+                if let proc = store.snapshot.allProcesses.first(where: { $0.identity == id }) {
+                    ProcessInspectorContent(store: store, process: proc)
+                } else {
+                    OverviewPanelContent(store: store)
+                }
+
+            case .harnessGroup(let groupID):
+                if let group = store.harnessTreeGroups.first(where: { $0.id == groupID }) {
+                    GroupInspectorContent(store: store, group: .harnessGroup(group))
+                } else {
+                    OverviewPanelContent(store: store)
+                }
+
+            case .serviceBucket(let bucketID):
+                if let bucket = store.serviceBucket(id: bucketID) {
+                    GroupInspectorContent(store: store, group: .serviceBucket(bucket))
+                } else {
+                    OverviewPanelContent(store: store)
+                }
+
+            case .harnessBranch(let branchID):
+                if let branch = store.harnessTreeBranches.first(where: { $0.id == branchID }) {
+                    GroupInspectorContent(store: store, group: .harnessBranch(branch))
+                } else {
+                    OverviewPanelContent(store: store)
+                }
+
+            case .agentSession(let sessionID):
+                if let session = store.knownAgentSessions.first(where: { $0.id == sessionID }) {
+                    GroupInspectorContent(store: store, group: .agentSession(session))
+                } else {
+                    OverviewPanelContent(store: store)
+                }
+
+            case .project(let projID):
+                if let project = store.projectGroups.first(where: { $0.id == projID }) {
+                    GroupInspectorContent(store: store, group: .project(project))
+                } else {
+                    OverviewPanelContent(store: store)
+                }
+
+            case .model(let modelID):
+                if let model = store.modelGroups.first(where: { $0.id == modelID }) {
+                    GroupInspectorContent(store: store, group: .model(model))
+                } else {
+                    OverviewPanelContent(store: store)
+                }
+
+            case nil:
                 OverviewPanelContent(store: store)
             }
-
-        case .harnessGroup(let groupID):
-            if let group = store.harnessTreeGroups.first(where: { $0.id == groupID }) {
-                GroupInspectorContent(store: store, group: .harnessGroup(group))
-            } else {
-                OverviewPanelContent(store: store)
-            }
-
-        case .serviceBucket(let bucketID):
-            if let bucket = store.serviceBucket(id: bucketID) {
-                GroupInspectorContent(store: store, group: .serviceBucket(bucket))
-            } else {
-                OverviewPanelContent(store: store)
-            }
-
-        case .harnessBranch(let branchID):
-            if let branch = store.harnessTreeBranches.first(where: { $0.id == branchID }) {
-                GroupInspectorContent(store: store, group: .harnessBranch(branch))
-            } else {
-                OverviewPanelContent(store: store)
-            }
-
-        case .agentSession(let sessionID):
-            if let session = store.knownAgentSessions.first(where: { $0.id == sessionID }) {
-                GroupInspectorContent(store: store, group: .agentSession(session))
-            } else {
-                OverviewPanelContent(store: store)
-            }
-
-        case .project(let projID):
-            if let project = store.projectGroups.first(where: { $0.id == projID }) {
-                GroupInspectorContent(store: store, group: .project(project))
-            } else {
-                OverviewPanelContent(store: store)
-            }
-
-        case .model(let modelID):
-            if let model = store.modelGroups.first(where: { $0.id == modelID }) {
-                GroupInspectorContent(store: store, group: .model(model))
-            } else {
-                OverviewPanelContent(store: store)
-            }
-
-        case nil:
-            OverviewPanelContent(store: store)
         }
     }
 }
@@ -133,7 +146,7 @@ private struct OverviewPanelContent: View {
         let usedGB = String(format: "%.1f", Double(sys.usedMemoryBytes) / 1_073_741_824.0)
         let totalGB = String(format: "%.0f", (Double(sys.totalMemoryBytes) / 1_073_741_824.0).rounded())
         let ramUsedPct = sys.memoryPressureRatio * 100.0
-        let historySlice = store.filteredHistory
+        let historySlice = store.overviewSparklineHistory
         let windowLabel = store.telemetryWindow.rawValue
         let chipSubtitle: String = {
             let base = "\(shortChipName(sys.chipName)) · \(sys.coreCount) cores"
@@ -227,6 +240,12 @@ private struct OverviewPanelContent: View {
                                     compactLegend: true,
                                     windowLabel: windowLabel
                                 )
+                                .onTapGesture {
+                                    withAnimation(Motion.resolved(Motion.snappy)) {
+                                        store.selectedTab = .history
+                                    }
+                                }
+                                .help("Click to open full 30-minute History timeline")
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -292,6 +311,12 @@ private struct OverviewPanelContent: View {
                                     compactLegend: true,
                                     windowLabel: windowLabel
                                 )
+                                .onTapGesture {
+                                    withAnimation(Motion.resolved(Motion.snappy)) {
+                                        store.selectedTab = .history
+                                    }
+                                }
+                                .help("Click to open full 30-minute History timeline")
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
                         }
@@ -336,7 +361,7 @@ private struct OverviewPanelContent: View {
                     Text(w.rawValue)
                         .font(.system(size: 10.5, weight: active ? .semibold : .medium))
                         .foregroundStyle(active ? Color.primary : Color.secondary)
-                        .padding(.horizontal, 8.5)
+                        .padding(.horizontal, 6.5)
                         .padding(.vertical, 4)
                         .background {
                             if active {

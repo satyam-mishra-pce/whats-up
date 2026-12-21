@@ -43,12 +43,13 @@ macOS Activity Monitor just shows twelve anonymous `node` processes. **WhatsUp**
 - **Quick ports & 1-click actions:** jump straight to `localhost:<port>`, stop runaway children, pause sampling, or clean up orphaned servers right from the popover
 
 ### Full Liquid Glass System Monitor
-- **5 Focused Lenses:**
+- **6 Focused Lenses:**
   - **Agents (`⌘1`):** 3-level hierarchy — *Harnesses / Local LLMs / Hosts* → *Agents & Service Categories* (`Core Runtime`, `MCP & Language Servers`, `Dev Servers`, `Build & Test`, `UI & Helpers`, `Orphaned Services`) → *Self + Spawned processes*
   - **Processes (`⌘2`):** Activity Monitor-style sortable table with semantic category chips, Finder-style `⌘`-click multi-select, collapsible idle rows, and customizable column presets (`Focused`, `Developer`, `Full Telemetry`)
   - **Projects (`⌘3`):** Group all AI activity by repository / working directory with quick Reveal in Finder & Open in Terminal
   - **Ports (`⌘4`):** Sortable port manager highlighting `Local` vs. `LAN`-exposed bindings with one-click Open in Browser and URL copy
   - **Models (`⌘5`):** Roll up CPU & RAM by active LLM model (`Local` vs. `Cloud`) with provenance (`CLI Flag`, `Session Log`, `Env Var`, `Config`)
+  - **History:** Rewind up to 30 minutes of CPU and memory usage to see which agents and processes were running during a spike. Save snapshots or export JSON, Markdown or CSV.
 - **Live Overview & Drill-Down Inspector Sidebar:**
   - Side-by-side **AI CPU** and **AI Memory** donuts + scrubbable `1m / 5m / 15m` sparklines, multi-segment memory composition bar, `Pressure / Swap / Disk / GPU` vitals, clickable categories, and recent activity feed
   - Click any harness, service group, agent, project, model, or process to inspect live sparklines, clickable causal lineage, spawned children, and ports
