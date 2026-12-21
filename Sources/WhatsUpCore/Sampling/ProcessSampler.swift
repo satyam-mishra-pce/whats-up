@@ -147,8 +147,8 @@ public final class ProcessSampler: @unchecked Sendable {
             return nil
         }
 
-        let name = extractCString(from: bsdInfo.pbi_name)
-        let fallbackComm = extractCString(from: bsdInfo.pbi_comm)
+        let name = Self.extractCString(from: bsdInfo.pbi_name)
+        let fallbackComm = Self.extractCString(from: bsdInfo.pbi_comm)
         let resolvedName = name.isEmpty ? fallbackComm : name
         let isOwnedByUser = bsdInfo.pbi_uid == myUID
         let identity = ProcessIdentity(
@@ -295,7 +295,7 @@ public final class ProcessSampler: @unchecked Sendable {
         guard proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &vnodeInfo, Int32(size)) == Int32(size) else {
             return ""
         }
-        return extractCString(from: vnodeInfo.pvi_cdir.vip_path)
+        return Self.extractCString(from: vnodeInfo.pvi_cdir.vip_path)
     }
 
     private func readArgumentsAndWhitelistedEnv(pid: pid_t) -> (
@@ -376,7 +376,7 @@ public final class ProcessSampler: @unchecked Sendable {
         return (args, modelEnv, contextEnv)
     }
 
-    private func readListeningPorts(pid: pid_t) -> [ListeningPort] {
+    private static func fileDescriptors(pid: pid_t) -> ArraySlice<proc_fdinfo> {
         let estimatedBytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
         guard estimatedBytes > 0 else { return [] }
 
@@ -385,14 +385,30 @@ public final class ProcessSampler: @unchecked Sendable {
         var fdInfos = [proc_fdinfo](repeating: proc_fdinfo(), count: capacity)
         let actualBytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, &fdInfos, Int32(capacity * fdStride))
         guard actualBytes > 0 else { return [] }
-        let count = Int(actualBytes) / fdStride
+        return fdInfos.prefix(Int(actualBytes) / fdStride)
+    }
 
+    /// Identify sessions owned by this process without opening any transcripts.
+    static func codexRolloutPaths(pid: pid_t, sessionsDirectory: String) -> Set<String> {
+        var paths = Set<String>()
+        let size = Int32(MemoryLayout<vnode_fdinfowithpath>.stride)
+        for fd in fileDescriptors(pid: pid) where fd.proc_fdtype == UInt32(PROX_FDTYPE_VNODE) {
+            var info = vnode_fdinfowithpath()
+            guard proc_pidfdinfo(pid, fd.proc_fd, PROC_PIDFDVNODEPATHINFO, &info, size) == size else { continue }
+            let path = extractCString(from: info.pvip.vip_path)
+            guard path.hasPrefix(sessionsDirectory + "/"), path.hasSuffix(".jsonl"),
+                  (path as NSString).lastPathComponent.hasPrefix("rollout-") else { continue }
+            paths.insert(path)
+        }
+        return paths
+    }
+
+    private func readListeningPorts(pid: pid_t) -> [ListeningPort] {
         var ports: [ListeningPort] = []
         var seen = Set<ListeningPort>()
         let sockSize = Int32(MemoryLayout<socket_fdinfo>.stride)
 
-        for i in 0..<count {
-            let fd = fdInfos[i]
+        for fd in Self.fileDescriptors(pid: pid) {
             guard fd.proc_fdtype == UInt32(PROX_FDTYPE_SOCKET) else { continue }
             var sockInfo = socket_fdinfo()
             guard proc_pidfdinfo(pid, fd.proc_fd, PROC_PIDFDSOCKETINFO, &sockInfo, sockSize) == sockSize else {
@@ -454,7 +470,7 @@ public final class ProcessSampler: @unchecked Sendable {
         }
     }
 
-    private func extractCString<T>(from tuple: T) -> String {
+    private static func extractCString<T>(from tuple: T) -> String {
         withUnsafeBytes(of: tuple) { raw in
             let bytes = raw.prefix { $0 != 0 }
             return String(decoding: bytes, as: UTF8.self)

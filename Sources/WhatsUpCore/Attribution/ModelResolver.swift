@@ -1,9 +1,10 @@
 import Foundation
+import SQLite3
 
 /// Resolves the active LLM model for an AI agent process using non-secret signals:
 /// 1. CLI arguments (`--model`, `-m`, `--model=`, `-c model=...`, `.gguf` paths)
 /// 2. Whitelisted model environment variables (never API keys or tokens)
-/// 3. Optional local agent config / session metadata files (mtime-cached, read-only)
+/// 3. Optional local agent config / session metadata (read-only)
 public final class ModelResolver: @unchecked Sendable {
     private struct FileCacheEntry {
         let mtime: Date
@@ -54,6 +55,9 @@ public final class ModelResolver: @unchecked Sendable {
 
         // 3. Local agent session logs / config files (optional, cached by mtime)
         if readSessionLogs {
+            if agentKind == .codex, let session = codexSessionModel(pid: process.pid) {
+                return session
+            }
             if let fromLog = resolveFromLocalFiles(
                 agentKind: agentKind,
                 workingDirectory: process.workingDirectory,
@@ -180,7 +184,42 @@ public final class ModelResolver: @unchecked Sendable {
         return nil
     }
 
-    // MARK: - Local Agent Metadata (mtime-cached, non-secret model field only)
+    // MARK: - Local Agent Metadata (non-secret model field only)
+
+    /// A shared app-server can have several rollouts open, even in the same project.
+    /// Query only model metadata by indexed thread ID and verify the full path.
+    private func codexSessionModel(pid: Int32) -> ModelAttribution? {
+        let directory = "\(homeDir)/.codex"
+        let paths = ProcessSampler.codexRolloutPaths(pid: pid, sessionsDirectory: "\(directory)/sessions")
+        guard !paths.isEmpty else { return nil }
+
+        var db: OpaquePointer?
+        defer { sqlite3_close(db) }
+        guard sqlite3_open_v2("\(directory)/state_5.sqlite", &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else {
+            return nil
+        }
+        var statement: OpaquePointer?
+        let query = "SELECT model FROM threads WHERE id = ? AND rollout_path = ? AND archived = 0"
+        guard sqlite3_prepare_v2(db, query, -1, &statement, nil) == SQLITE_OK else { return nil }
+        defer { sqlite3_finalize(statement) }
+
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        var models = Set<String>()
+        for path in paths {
+            let id = String(path.dropLast(".jsonl".count).suffix(36))
+            guard UUID(uuidString: id) != nil,
+                  sqlite3_reset(statement) == SQLITE_OK,
+                  sqlite3_bind_text(statement, 1, id, -1, transient) == SQLITE_OK,
+                  sqlite3_bind_text(statement, 2, path, -1, transient) == SQLITE_OK,
+                  sqlite3_step(statement) == SQLITE_ROW,
+                  let value = sqlite3_column_text(statement, 0) else { return nil }
+            let model = String(cString: value).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !model.isEmpty else { return nil }
+            models.insert(model)
+        }
+        guard models.count == 1, let model = models.first else { return .unknown }
+        return ModelAttribution(modelName: model, confidence: .sessionLog, sourceDetail: "Codex thread metadata")
+    }
 
     private func resolveFromLocalFiles(
         agentKind: AgentKind,
