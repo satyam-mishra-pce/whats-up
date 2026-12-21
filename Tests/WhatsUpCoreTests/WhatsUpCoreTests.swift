@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 import Testing
 @testable import WhatsUpCore
 
@@ -218,6 +219,55 @@ struct AgentClassifierTests {
 
 @Suite("Model Resolution")
 struct ModelResolverTests {
+    @Test("Codex uses only open rollouts, respects privacy and avoids guessing across models")
+    func resolvesCodexSessions() throws {
+        // libproc reports the physical path (e.g. /private/var instead of /var).
+        let root = try #require(realpath(FileManager.default.temporaryDirectory.path, nil))
+        defer { free(root) }
+        let home = URL(fileURLWithPath: String(cString: root)).appendingPathComponent(UUID().uuidString)
+        let codex = home.appendingPathComponent(".codex")
+        let sessions = codex.appendingPathComponent("sessions")
+        try FileManager.default.createDirectory(at: sessions, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        try #"model = "default-model""#.write(to: codex.appendingPathComponent("config.toml"), atomically: true, encoding: .utf8)
+
+        let resolver = ModelResolver(homeDirectory: home.path)
+        let process = AgentClassifierTests().makeRaw(pid: getpid(), name: "codex", args: ["codex", "app-server"])
+        var db: OpaquePointer?
+        defer { sqlite3_close(db) }
+        try #require(sqlite3_open(codex.appendingPathComponent("state_5.sqlite").path, &db) == SQLITE_OK)
+        func execute(_ sql: String) throws {
+            try #require(sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK)
+        }
+        try execute("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, model TEXT, archived INTEGER DEFAULT 0)")
+        func rollout(model: String) throws -> URL {
+            let id = UUID().uuidString.lowercased()
+            let file = sessions.appendingPathComponent("rollout-2026-01-01T00-00-00-\(id).jsonl")
+            try Data().write(to: file)
+            let path = file.path.replacingOccurrences(of: "'", with: "''")
+            try execute("INSERT INTO threads (id, rollout_path, model) VALUES ('\(id)', '\(path)', '\(model)')")
+            return file
+        }
+
+        let first = try rollout(model: "active-model")
+        let second = try rollout(model: "other-model")
+        #expect(resolver.resolve(for: process, agentKind: .codex).modelName == "default-model")
+        let handle = try FileHandle(forWritingTo: first)
+        defer { try? handle.close() }
+        let active = resolver.resolve(for: process, agentKind: .codex)
+        #expect(active.modelName == "active-model")
+        #expect(active.confidence == .sessionLog)
+        #expect(resolver.resolve(for: process, agentKind: .codex, readSessionLogs: false).confidence == .unknown)
+
+        let other = try FileHandle(forWritingTo: second)
+        defer { try? other.close() }
+        #expect(resolver.resolve(for: process, agentKind: .codex).confidence == .unknown)
+        try execute("UPDATE threads SET model = 'shared-model'")
+        #expect(resolver.resolve(for: process, agentKind: .codex).modelName == "shared-model")
+        try execute("UPDATE threads SET rollout_path = 'unrelated'")
+        #expect(resolver.resolve(for: process, agentKind: .codex).confidence == .config)
+    }
+
     @Test("Parses CLI flags accurately including Codex -c model=")
     func parsesCLIFlags() {
         let a = ModelResolver.parseModelFromArguments(["claude", "--model", "claude-opus-4-6"], agentKind: .claudeCode)
