@@ -779,8 +779,15 @@ struct ReliabilityAndWatchdogTests {
         #expect(demoActions == [.notifyOrphans([idleOrphan])])
     }
 
-    @Test("WatchdogEngine requires sustained high AI CPU and respects cooldown")
+    @Test("WatchdogEngine defaults to quiet 5-minute sustain, tracks exact peak spike moment, and respects cooldown")
     func watchdogRunawayCPUSustainAndCooldown() {
+        // Verify quiet-by-default config: enabled with 5-minute (300s) sustain so normal builds never trigger it
+        let defaults = WatchdogConfig()
+        #expect(defaults.runawayCPUEnabled == true)
+        #expect(defaults.runawayCPUThresholdPercent == 60)
+        #expect(defaults.runawaySustainSeconds == 300)
+        #expect(defaults.runawayCooldownSeconds == 600)
+
         let engine = WatchdogEngine()
         let t0 = Date(timeIntervalSince1970: 1_766_100_000)
         let sys = SystemMetricsSnapshot(
@@ -790,52 +797,105 @@ struct ReliabilityAndWatchdogTests {
             wiredMemoryBytes: 2 * 1_073_741_824, compressedMemoryBytes: 0,
             freeMemoryBytes: 10 * 1_073_741_824
         )
-        let hotProc = MonitoredProcess(
-            identity: ProcessIdentity(pid: 8001, startTimeSec: 1_766_000_000, startTimeUsec: 0),
-            pid: 8001, ppid: 1, pgid: 8001,
-            name: "cargo", executablePath: "/usr/bin/cargo",
-            commandLine: "cargo build", arguments: ["cargo", "build"],
-            workingDirectory: "/tmp", startDate: t0,
-            role: .spawned, agentKind: .codex, agentRootIdentity: nil,
-            hostAppName: nil, model: nil, lineage: ["Codex", "cargo"],
-            depthFromAgent: 1, cpuPercent: 720.0, // 72% of 10-core Mac
-            memoryBytes: 500_000_000, residentBytes: 500_000_000,
-            diskReadBytesPerSec: 0, diskWriteBytesPerSec: 0,
-            threadCount: 16, listeningPorts: []
-        )
-        let hotSnap = MonitorSnapshot(
-            timestamp: t0, system: sys, allProcesses: [hotProc],
-            agentSessions: [], modelSummaries: [], aiPorts: [], isDemoData: false
-        )
+        func makeHotSnap(cpuRaw: Double, name: String = "cargo", pid: Int32 = 8001, at ts: Date) -> MonitorSnapshot {
+            let proc = MonitoredProcess(
+                identity: ProcessIdentity(pid: pid, startTimeSec: 1_766_000_000, startTimeUsec: 0),
+                pid: pid, ppid: 1, pgid: pid,
+                name: name, executablePath: "/usr/bin/\(name)",
+                commandLine: "\(name) build", arguments: [name, "build"],
+                workingDirectory: "/tmp", startDate: t0,
+                role: .spawned, agentKind: .codex, agentRootIdentity: nil,
+                harnessKind: .t3Code, harnessName: "T3 Code",
+                hostAppName: "T3 Code", model: nil, lineage: ["T3 Code", "Codex", name],
+                depthFromAgent: 2, cpuPercent: cpuRaw,
+                memoryBytes: 500_000_000, residentBytes: 500_000_000,
+                diskReadBytesPerSec: 0, diskWriteBytesPerSec: 0,
+                threadCount: 16, listeningPorts: []
+            )
+            return MonitorSnapshot(
+                timestamp: ts, system: sys, allProcesses: [proc],
+                agentSessions: [], modelSummaries: [], aiPorts: [], isDemoData: false
+            )
+        }
         let calmSnap = MonitorSnapshot(
             timestamp: t0, system: sys, allProcesses: [],
             agentSessions: [], modelSummaries: [], aiPorts: [], isDemoData: false
         )
-        let config = WatchdogConfig(
-            orphanAlertEnabled: false,
-            autoCleanIdleOrphans: false,
-            runawayCPUEnabled: true,
-            runawayCPUThresholdPercent: 60,
-            runawaySustainSeconds: 20,
-            runawayCooldownSeconds: 300
+
+        // Short 4-minute build must NOT trigger under default 5-minute quiet config
+        #expect(engine.evaluate(snapshot: makeHotSnap(cpuRaw: 720, at: t0), config: defaults, now: t0).isEmpty)
+        #expect(engine.evaluate(snapshot: makeHotSnap(cpuRaw: 850, at: t0.addingTimeInterval(240)), config: defaults, now: t0.addingTimeInterval(240)).isEmpty)
+        // Build finishes -> timer resets
+        #expect(engine.evaluate(snapshot: calmSnap, config: defaults, now: t0.addingTimeInterval(250)).isEmpty)
+
+        // New sustained episode starting at t+300s, peaking at t+440s (88%), still hot at t+601s (68%)
+        let episodeStart = t0.addingTimeInterval(300)
+        let peakMoment = t0.addingTimeInterval(440)
+        let triggerMoment = t0.addingTimeInterval(601)
+
+        #expect(engine.evaluate(snapshot: makeHotSnap(cpuRaw: 700, at: episodeStart), config: defaults, now: episodeStart).isEmpty)
+        #expect(engine.evaluate(snapshot: makeHotSnap(cpuRaw: 880, name: "rustc", pid: 8002, at: peakMoment), config: defaults, now: peakMoment).isEmpty)
+        #expect(engine.evaluate(snapshot: makeHotSnap(cpuRaw: 680, at: t0.addingTimeInterval(590)), config: defaults, now: t0.addingTimeInterval(590)).isEmpty)
+
+        let fired = engine.evaluate(snapshot: makeHotSnap(cpuRaw: 680, at: triggerMoment), config: defaults, now: triggerMoment)
+        #expect(fired.count == 1)
+        guard case .notifyRunawayCPU(let alert) = fired.first else {
+            Issue.record("Expected notifyRunawayCPU action")
+            return
+        }
+        #expect(abs(alert.aiCPUPercent - 68.0) < 0.01)
+        #expect(abs(alert.peakCPUPercent - 88.0) < 0.01)
+        #expect(alert.startedAt == episodeStart)
+        #expect(alert.spikeTimestamp == peakMoment)
+        #expect(alert.triggeredAt == triggerMoment)
+        #expect(alert.sustainedSeconds == 301)
+        #expect(alert.topProcessName == "rustc")
+        #expect(alert.topProcessPID == 8002)
+        #expect(alert.topOwnerName == "T3 Code")
+
+        // Within 600s cooldown -> must NOT refire
+        let midCooldown = triggerMoment.addingTimeInterval(300)
+        #expect(engine.evaluate(snapshot: makeHotSnap(cpuRaw: 750, at: midCooldown), config: defaults, now: midCooldown).isEmpty)
+
+        // After cooldown expires -> allowed to fire again with the NEW spike timestamp
+        let postCooldown = triggerMoment.addingTimeInterval(605)
+        let refired = engine.evaluate(snapshot: makeHotSnap(cpuRaw: 790, name: "node", pid: 8009, at: postCooldown), config: defaults, now: postCooldown)
+        #expect(refired.count == 1)
+        if case .notifyRunawayCPU(let alert2) = refired.first {
+            #expect(alert2.spikeTimestamp == postCooldown)
+            #expect(alert2.topProcessName == "node")
+            #expect(alert2.topProcessPID == 8009)
+        } else {
+            Issue.record("Expected second notifyRunawayCPU after cooldown")
+        }
+    }
+
+    @Test("WatchdogNotificationRoute round-trips deep-link payloads for Runaway CPU and Orphan alerts")
+    func watchdogNotificationRouteRoundTrip() {
+        let spikeTs = Date(timeIntervalSince1970: 1_766_100_440)
+        let alertTs = Date(timeIntervalSince1970: 1_766_100_601)
+        let runaway = WatchdogNotificationRoute.runawayCPU(
+            spikeTimestamp: spikeTs,
+            alertTimestamp: alertTs,
+            sustainedSeconds: 300,
+            peakCPUPercent: 88.5,
+            topProcessName: "rustc",
+            topProcessPID: 8002,
+            topOwnerName: "T3 Code"
         )
+        let runawayInfo = runaway.toUserInfo()
+        #expect(WatchdogNotificationRoute.from(userInfo: runawayInfo) == runaway)
 
-        // Start hot at t0, dip calm at t+10s -> timer resets
-        #expect(engine.evaluate(snapshot: hotSnap, config: config, now: t0).isEmpty)
-        #expect(engine.evaluate(snapshot: calmSnap, config: config, now: t0.addingTimeInterval(10)).isEmpty)
+        let orphan = WatchdogNotificationRoute.orphan(
+            timestamp: alertTs,
+            processName: "vite",
+            processPID: 9001
+        )
+        let orphanInfo = orphan.toUserInfo()
+        #expect(WatchdogNotificationRoute.from(userInfo: orphanInfo) == orphan)
 
-        // Restart hot at t+20s, not yet sustained at t+35s, fires at t+41s
-        #expect(engine.evaluate(snapshot: hotSnap, config: config, now: t0.addingTimeInterval(20)).isEmpty)
-        #expect(engine.evaluate(snapshot: hotSnap, config: config, now: t0.addingTimeInterval(35)).isEmpty)
-        let fired = engine.evaluate(snapshot: hotSnap, config: config, now: t0.addingTimeInterval(41))
-        #expect(fired == [.notifyRunawayCPU(aiCPUPercent: 72.0, topProcessName: "cargo")])
-
-        // Within 300s cooldown -> must NOT refire
-        #expect(engine.evaluate(snapshot: hotSnap, config: config, now: t0.addingTimeInterval(150)).isEmpty)
-
-        // After cooldown expires (t+342s) -> allowed to fire again
-        let refired = engine.evaluate(snapshot: hotSnap, config: config, now: t0.addingTimeInterval(342))
-        #expect(refired == [.notifyRunawayCPU(aiCPUPercent: 72.0, topProcessName: "cargo")])
+        #expect(WatchdogNotificationRoute.from(userInfo: ["kind": "unknown"]) == nil)
+        #expect(WatchdogNotificationRoute.from(userInfo: [:]) == nil)
     }
 
     @Test("ProcessController refuses to signal protected PIDs (0, 1, self)")

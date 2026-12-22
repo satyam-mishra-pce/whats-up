@@ -19,12 +19,28 @@ struct MenuBarOverlayView: View {
     private let rightSpacing: CGFloat = 6
     private let defaultChildPreviewLimit: Int = 4
     private let maxListHeight: CGFloat = 344
+
+    private var effectiveMaxListHeight: CGFloat {
+        let hasRunaway = store.activeRunawayAlert != nil
+        let hasOrphans = !store.snapshot.orphanedProcesses.isEmpty
+        if hasRunaway && hasOrphans {
+            return 270
+        }
+        if hasRunaway {
+            return 304
+        }
+        return maxListHeight
+    }
     private let footerControlHeight: CGFloat = 30
 
     var body: some View {
         GlassEffectContainer(spacing: 12) {
             VStack(alignment: .leading, spacing: 12) {
                 summaryCard
+
+                if let alert = store.activeRunawayAlert {
+                    runawayAlertCard(alert)
+                }
 
                 if !store.snapshot.orphanedProcesses.isEmpty {
                     orphanCard
@@ -45,20 +61,36 @@ struct MenuBarOverlayView: View {
             .padding(14)
             .overlay(alignment: .bottom) {
                 if let msg = store.statusMessage {
-                    Text(msg)
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.primary)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .glassCapsule()
-                        .padding(.bottom, 52)
-                        .transition(.opacity.combined(with: .move(edge: .bottom)))
+                    HStack(spacing: 8) {
+                        Text(msg)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        if let action = store.statusAction {
+                            Button {
+                                action.perform()
+                                store.clearStatusToast()
+                                openMonitorWindow()
+                            } label: {
+                                Text(action.label)
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(Palette.cpu)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .glassCapsule()
+                    .padding(.bottom, 52)
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
                 }
             }
         }
         .environment(\.glassNamespace, glass)
         .frame(width: popoverWidth)
         .animation(Motion.resolved(Motion.snappy), value: store.snapshot.orphanedProcesses.isEmpty)
+        .animation(Motion.resolved(Motion.snappy), value: store.activeRunawayAlert?.id)
         .animation(Motion.resolved(Motion.snappy), value: store.statusMessage)
         .onAppear {
             store.isPopoverVisible = true
@@ -122,6 +154,79 @@ struct MenuBarOverlayView: View {
                 .foregroundStyle(valueColor)
                 .lineLimit(1)
         }
+    }
+
+    // MARK: - Runaway CPU Spike Alert Card
+
+    private func runawayAlertCard(_ alert: RunawayCPUAlert) -> some View {
+        let peakPct = MetricFormat.cpu(alert.peakCPUPercent)
+        let mins = max(1, Int((alert.sustainedSeconds / 60.0).rounded()))
+        let culprit = [alert.topOwnerName, alert.topProcessName]
+            .compactMap { $0 }
+            .filter { !$0.isEmpty }
+            .joined(separator: " · ")
+
+        return HStack(spacing: 8) {
+            Button {
+                store.inspectRunawayAlertInHistory(alert)
+                openMonitorWindow()
+            } label: {
+                VStack(alignment: .leading, spacing: 1.5) {
+                    HStack(spacing: 4) {
+                        Text("High AI CPU")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(.primary)
+                        Text(peakPct)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .monospacedDigit()
+                            .foregroundStyle(Palette.cpu)
+                        Text("· \(mins)m+")
+                            .font(.system(size: 11))
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                    if !culprit.isEmpty {
+                        Text(culprit)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                store.inspectRunawayAlertInHistory(alert)
+                openMonitorWindow()
+            } label: {
+                Text("History")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 3.5)
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .glassEffect(.regular.interactive(), in: Capsule())
+
+            Button {
+                withAnimation(Motion.resolved(Motion.snappy)) {
+                    store.dismissActiveRunawayAlert()
+                }
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 20, height: 20)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .help("Dismiss alert")
+        }
+        .frame(maxWidth: .infinity)
+        .glassCard(cornerRadius: 14, padding: 10, id: "runaway-alert")
     }
 
     // MARK: - Orphan Notice Card
@@ -320,7 +425,7 @@ struct MenuBarOverlayView: View {
             rowCount = n
         }
         let estimated = CGFloat(max(1, rowCount)) * 49 + 4
-        return min(maxListHeight, estimated)
+        return min(effectiveMaxListHeight, estimated)
     }
 
     private var emptyAIState: some View {

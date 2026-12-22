@@ -1,16 +1,60 @@
 import AppKit
 import SwiftUI
+import UserNotifications
 import WhatsUpCore
 
 extension Notification.Name {
     static let whatsupOpenMonitor = Notification.Name("WhatsUpOpenMonitorWindow")
 }
 
+/// Bridges macOS `UNUserNotificationCenterDelegate` callbacks (which arrive off-main-actor)
+/// cleanly into `@MainActor` navigation so clicking any Watchdog notification opens WhatsUp
+/// straight to the offending spike in History.
+final class WatchdogNotificationDelegate: NSObject, UNUserNotificationCenterDelegate, @unchecked Sendable {
+    private let onRoute: @MainActor @Sendable (WatchdogNotificationRoute) -> Void
+
+    init(onRoute: @escaping @MainActor @Sendable (WatchdogNotificationRoute) -> Void) {
+        self.onRoute = onRoute
+        super.init()
+    }
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        if notification.request.content.sound != nil {
+            completionHandler([.banner, .list, .sound])
+        } else {
+            completionHandler([.banner, .list])
+        }
+    }
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        let route = WatchdogNotificationRoute.from(userInfo: response.notification.request.content.userInfo)
+        let handler = onRoute
+        if let route {
+            Task { @MainActor in
+                handler(route)
+            }
+        }
+        completionHandler()
+    }
+}
+
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     var shouldOpenMonitorOnLaunch: Bool = true
+    weak var store: MonitorStore?
+    private var notificationDelegate: WatchdogNotificationDelegate?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        configureNotificationCenter()
+
         if shouldOpenMonitorOnLaunch {
             NSApp.setActivationPolicy(.regular)
             DispatchQueue.main.async {
@@ -19,6 +63,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else {
             NSApp.setActivationPolicy(.accessory)
         }
+    }
+
+    private func configureNotificationCenter() {
+        guard MonitorStore.supportsUserNotifications else { return }
+        let delegate = WatchdogNotificationDelegate { [weak self] route in
+            self?.handleNotificationRoute(route)
+        }
+        self.notificationDelegate = delegate
+
+        let center = UNUserNotificationCenter.current()
+        center.delegate = delegate
+
+        let inspectHistory = UNNotificationAction(
+            identifier: WatchdogNotificationRoute.inspectHistoryActionIdentifier,
+            title: "Inspect Spike in History",
+            options: [.foreground]
+        )
+        let runawayCategory = UNNotificationCategory(
+            identifier: WatchdogNotificationRoute.runawayCategoryIdentifier,
+            actions: [inspectHistory],
+            intentIdentifiers: [],
+            options: []
+        )
+        let orphanCategory = UNNotificationCategory(
+            identifier: WatchdogNotificationRoute.orphanCategoryIdentifier,
+            actions: [],
+            intentIdentifiers: [],
+            options: []
+        )
+        center.setNotificationCategories([runawayCategory, orphanCategory])
+    }
+
+    private func handleNotificationRoute(_ route: WatchdogNotificationRoute) {
+        shouldOpenMonitorOnLaunch = true
+        store?.handleNotificationRoute(route)
+        NSApp.setActivationPolicy(.regular)
+        NSApp.activate(ignoringOtherApps: true)
+        NotificationCenter.default.post(name: .whatsupOpenMonitor, object: nil)
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -42,6 +124,7 @@ struct WhatsUpApp: App {
     init() {
         let s = MonitorStore()
         _store = State(initialValue: s)
+        appDelegate.store = s
         #if DEBUG
         if ScreenshotCaptureHarness.outputDir != nil {
             appDelegate.shouldOpenMonitorOnLaunch = false
@@ -188,7 +271,8 @@ struct WhatsUpApp: App {
     private var menuBarLabel: some View {
         let hasAlert = store.menuBarAlertDot && (
             !store.snapshot.orphanedProcesses.isEmpty ||
-            store.snapshot.system.memoryPressureLevel == .critical
+            store.snapshot.system.memoryPressureLevel == .critical ||
+            store.activeRunawayAlert != nil
         )
 
         HStack(spacing: 4) {

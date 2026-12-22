@@ -5,22 +5,32 @@ import WhatsUpCore
 struct SettingsView: View {
     @Bindable var store: MonitorStore
     @State private var launchAtLogin: Bool = SMAppService.mainApp.status == .enabled
+    @State private var selectedTab: Int
+
+    init(store: MonitorStore, initialTab: Int = 0) {
+        self.store = store
+        _selectedTab = State(initialValue: initialTab)
+    }
 
     var body: some View {
-        TabView {
+        TabView(selection: $selectedTab) {
             generalTab
                 .tabItem { Label("General", systemImage: "gearshape") }
+                .tag(0)
 
             menuBarTab
                 .tabItem { Label("Menu Bar", systemImage: "menubar.rectangle") }
+                .tag(1)
 
             watchdogsTab
                 .tabItem { Label("Watchdogs", systemImage: "bell.badge") }
+                .tag(2)
 
             privacyTab
                 .tabItem { Label("Privacy", systemImage: "hand.raised") }
+                .tag(3)
         }
-        .frame(width: 560, height: 420)
+        .frame(width: 560, height: 472)
     }
 
     // MARK: - General Tab
@@ -158,9 +168,28 @@ struct SettingsView: View {
                 }
                 .disabled(!store.watchdogRunawayCPUEnabled)
 
-                Text("Triggers after AI workloads stay above the threshold for 20 seconds, with a 5-minute cooldown.")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+                Picker("Sustained for", selection: $store.watchdogRunawaySustainMinutes) {
+                    Text("1 minute").tag(1)
+                    Text("2 minutes").tag(2)
+                    Text("5 minutes (Quiet)").tag(5)
+                    Text("10 minutes").tag(10)
+                }
+                .disabled(!store.watchdogRunawayCPUEnabled)
+
+                Toggle("Play notification sound", isOn: $store.watchdogRunawaySoundEnabled)
+                    .disabled(!store.watchdogRunawayCPUEnabled)
+
+                HStack {
+                    Text("Quiet by default — waits \(store.watchdogRunawaySustainMinutes) \(store.watchdogRunawaySustainMinutes == 1 ? "minute" : "minutes") before alerting so normal builds don't set it off. Clicking an alert jumps straight to the spike in History.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 10)
+                    Button("Test Alert") {
+                        store.sendTestRunawayAlert()
+                    }
+                    .controlSize(.small)
+                    .disabled(!store.watchdogRunawayCPUEnabled)
+                }
             }
         }
         .formStyle(.grouped)

@@ -545,7 +545,23 @@ private struct OverviewPanelContent: View {
                                 return id
                             }()
 
-                            if let liveTarget {
+                            if let jumpTs = ev.historyJumpTimestamp, ev.kind == .runawayCPU {
+                                Button {
+                                    withAnimation(Motion.resolved(Motion.snappy)) {
+                                        store.jumpToHistorySpike(
+                                            at: jumpTs,
+                                            sustainedSeconds: TimeInterval(max(1, store.watchdogRunawaySustainMinutes) * 60),
+                                            processName: ev.culpritProcessName,
+                                            pid: ev.culpritProcessPID
+                                        )
+                                    }
+                                } label: {
+                                    recentEventRowContent(ev, isInteractive: true)
+                                }
+                                .buttonStyle(.plain)
+                                .glassEffect(.regular.interactive(), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .help("Jump straight to this spike in History")
+                            } else if let liveTarget {
                                 Button {
                                     withAnimation(Motion.resolved(Motion.smooth)) {
                                         store.inspect(.process(liveTarget))
@@ -555,6 +571,22 @@ private struct OverviewPanelContent: View {
                                 }
                                 .buttonStyle(.plain)
                                 .glassEffect(.regular.interactive(), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            } else if let jumpTs = ev.historyJumpTimestamp {
+                                Button {
+                                    withAnimation(Motion.resolved(Motion.snappy)) {
+                                        store.jumpToHistorySpike(
+                                            at: jumpTs,
+                                            sustainedSeconds: 60,
+                                            processName: ev.culpritProcessName,
+                                            pid: ev.culpritProcessPID
+                                        )
+                                    }
+                                } label: {
+                                    recentEventRowContent(ev, isInteractive: true)
+                                }
+                                .buttonStyle(.plain)
+                                .glassEffect(.regular.interactive(), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .help("Inspect this moment in History")
                             } else {
                                 recentEventRowContent(ev, isInteractive: false)
                             }

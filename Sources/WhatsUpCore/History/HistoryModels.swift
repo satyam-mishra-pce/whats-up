@@ -177,19 +177,28 @@ public struct HistoricalActivityEvent: Identifiable, Codable, Sendable, Hashable
     public let kind: String
     public let title: String
     public let detail: String
+    public let jumpTimestamp: Date?
+    public let culpritProcessName: String?
+    public let culpritProcessPID: Int32?
 
     public init(
         id: UUID = UUID(),
         timestamp: Date,
         kind: String,
         title: String,
-        detail: String
+        detail: String,
+        jumpTimestamp: Date? = nil,
+        culpritProcessName: String? = nil,
+        culpritProcessPID: Int32? = nil
     ) {
         self.id = id
         self.timestamp = timestamp
         self.kind = kind
         self.title = title
         self.detail = detail
+        self.jumpTimestamp = jumpTimestamp
+        self.culpritProcessName = culpritProcessName
+        self.culpritProcessPID = culpritProcessPID
     }
 }
 

@@ -58,7 +58,7 @@ macOS Activity Monitor just shows twelve anonymous `node` processes. **WhatsUp**
   - Graceful `SIGTERM` stop with automatic 2-second escalation to `Force Quit (SIGKILL)`
 - **Proactive Watchdogs:**
   - **Orphan Guard:** get notified when detached AI children persist past your grace period (2 / 5 / 15m), with optional auto-cleanup for idle (`<1% CPU`) orphans
-  - **Runaway CPU Guard:** native macOS notifications when sustained AI CPU crosses your threshold (40% / 60% / 80%)
+  - **Runaway CPU Guard:** quiet-by-default native macOS notifications (only after 5m of sustained high AI CPU so normal builds don't set it off; configurable 1 / 2 / 5 / 10m and 40% / 60% / 80%). Clicking an alert jumps straight to that spike in History
 - **Command Palette (`⌘K`) & Built-in Demo Mode (`⌘⇧D`):**
   - Jump to any process, open any port, toggle Quiet Mode, export a secret-free Markdown diagnostic report (`⌘⇧C`), or explore with safe simulated data
 

@@ -117,6 +117,7 @@ public enum ActivityEventKind: String, Sendable {
     case exited = "Exited"
     case frozen = "Frozen"
     case resumed = "Resumed"
+    case runawayCPU = "Alert"
 }
 
 public struct ActivityEvent: Identifiable, Hashable, Sendable {
@@ -126,6 +127,9 @@ public struct ActivityEvent: Identifiable, Hashable, Sendable {
     public let title: String
     public let detail: String
     public let processIdentity: ProcessIdentity?
+    public let historyJumpTimestamp: Date?
+    public let culpritProcessName: String?
+    public let culpritProcessPID: Int32?
 
     public init(
         id: UUID = UUID(),
@@ -133,7 +137,10 @@ public struct ActivityEvent: Identifiable, Hashable, Sendable {
         kind: ActivityEventKind,
         title: String,
         detail: String,
-        processIdentity: ProcessIdentity? = nil
+        processIdentity: ProcessIdentity? = nil,
+        historyJumpTimestamp: Date? = nil,
+        culpritProcessName: String? = nil,
+        culpritProcessPID: Int32? = nil
     ) {
         self.id = id
         self.timestamp = timestamp
@@ -141,6 +148,19 @@ public struct ActivityEvent: Identifiable, Hashable, Sendable {
         self.title = title
         self.detail = detail
         self.processIdentity = processIdentity
+        self.historyJumpTimestamp = historyJumpTimestamp
+        self.culpritProcessName = culpritProcessName
+        self.culpritProcessPID = culpritProcessPID
+    }
+}
+
+public struct StatusToastAction: Sendable {
+    public let label: String
+    public let perform: @MainActor @Sendable () -> Void
+
+    public init(label: String, perform: @escaping @MainActor @Sendable () -> Void) {
+        self.label = label
+        self.perform = perform
     }
 }
 
@@ -558,6 +578,9 @@ public final class MonitorStore {
     public var historySortByMemory: Bool = false
     public private(set) var lastError: String?
     public private(set) var statusMessage: String?
+    public private(set) var statusAction: StatusToastAction?
+    public private(set) var recentRunawayAlerts: [RunawayCPUAlert] = []
+    public private(set) var activeRunawayAlert: RunawayCPUAlert?
 
     // Termination escalation & freeze states (`SIGTERM` -> wait 2s -> `Force Quit`; `SIGSTOP`/`SIGCONT`)
     public private(set) var stoppingIdentities: Set<ProcessIdentity> = []
@@ -723,11 +746,17 @@ public final class MonitorStore {
     public var watchdogOrphanDelayMinutes: Int = 5 {
         didSet { UserDefaults.standard.set(watchdogOrphanDelayMinutes, forKey: Keys.watchdogOrphanDelay) }
     }
-    public var watchdogRunawayCPUEnabled: Bool = false {
+    public var watchdogRunawayCPUEnabled: Bool = true {
         didSet { UserDefaults.standard.set(watchdogRunawayCPUEnabled, forKey: Keys.watchdogRunawayCPU) }
     }
     public var watchdogRunawayCPUThreshold: Double = 60 {
         didSet { UserDefaults.standard.set(watchdogRunawayCPUThreshold, forKey: Keys.watchdogRunawayThreshold) }
+    }
+    public var watchdogRunawaySustainMinutes: Int = 5 {
+        didSet { UserDefaults.standard.set(watchdogRunawaySustainMinutes, forKey: Keys.watchdogRunawaySustainMinutes) }
+    }
+    public var watchdogRunawaySoundEnabled: Bool = false {
+        didSet { UserDefaults.standard.set(watchdogRunawaySoundEnabled, forKey: Keys.watchdogRunawaySound) }
     }
     public var watchdogAutoCleanOrphans: Bool = false {
         didSet { UserDefaults.standard.set(watchdogAutoCleanOrphans, forKey: Keys.watchdogAutoClean) }
@@ -738,6 +767,8 @@ public final class MonitorStore {
                 history.removeAll()
                 processHistory.removeAll()
                 recentEvents.removeAll()
+                recentRunawayAlerts.removeAll()
+                activeRunawayAlert = nil
                 previousLiveAIByID.removeAll()
                 simulatedFrozenIdentities.removeAll()
                 selectedProcessIDs.removeAll()
@@ -768,6 +799,7 @@ public final class MonitorStore {
     private var processHistory: [ProcessIdentity: [ProcessHistoryPoint]] = [:]
     private let maxProcessHistoryPoints = 600
     @ObservationIgnored private var lastRollingCheckpointAt: Date = .distantPast
+    @ObservationIgnored private var pendingNotificationRoute: WatchdogNotificationRoute? = nil
 
     private struct DerivedCacheKey: Equatable {
         let generation: Int
@@ -819,6 +851,8 @@ public final class MonitorStore {
         static let watchdogOrphanDelay = "whatsup.watchdogOrphanDelay"
         static let watchdogRunawayCPU = "whatsup.watchdogRunawayCPU"
         static let watchdogRunawayThreshold = "whatsup.watchdogRunawayThreshold"
+        static let watchdogRunawaySustainMinutes = "whatsup.watchdogRunawaySustainMinutes"
+        static let watchdogRunawaySound = "whatsup.watchdogRunawaySound"
         static let watchdogAutoClean = "whatsup.watchdogAutoClean"
     }
 
@@ -880,9 +914,16 @@ public final class MonitorStore {
         self.watchdogOrphanAlertEnabled = UserDefaults.standard.bool(forKey: Keys.watchdogOrphanAlert)
         let savedDelay = UserDefaults.standard.integer(forKey: Keys.watchdogOrphanDelay)
         if savedDelay > 0 { self.watchdogOrphanDelayMinutes = savedDelay }
-        self.watchdogRunawayCPUEnabled = UserDefaults.standard.bool(forKey: Keys.watchdogRunawayCPU)
+        if UserDefaults.standard.object(forKey: Keys.watchdogRunawayCPU) != nil {
+            self.watchdogRunawayCPUEnabled = UserDefaults.standard.bool(forKey: Keys.watchdogRunawayCPU)
+        } else {
+            self.watchdogRunawayCPUEnabled = true
+        }
         let savedThresh = UserDefaults.standard.double(forKey: Keys.watchdogRunawayThreshold)
         if savedThresh > 0 { self.watchdogRunawayCPUThreshold = savedThresh }
+        let savedSustain = UserDefaults.standard.integer(forKey: Keys.watchdogRunawaySustainMinutes)
+        if savedSustain > 0 { self.watchdogRunawaySustainMinutes = savedSustain }
+        self.watchdogRunawaySoundEnabled = UserDefaults.standard.bool(forKey: Keys.watchdogRunawaySound)
         self.watchdogAutoCleanOrphans = UserDefaults.standard.bool(forKey: Keys.watchdogAutoClean)
 
         observeMenuTracking()
@@ -926,6 +967,10 @@ public final class MonitorStore {
                 }
                 HistoryRetention.pruneAndCompact(&deduped)
                 self.history = deduped
+            }
+            if !self.history.isEmpty, let pending = self.pendingNotificationRoute {
+                self.pendingNotificationRoute = nil
+                self.handleNotificationRoute(pending)
             }
         }
     }
@@ -1059,7 +1104,7 @@ public final class MonitorStore {
 
     // MARK: - Proactive Watchdogs & Local Notifications
 
-    private static var supportsUserNotifications: Bool {
+    public static var supportsUserNotifications: Bool {
         Bundle.main.bundleURL.pathExtension == "app" && Bundle.main.bundleIdentifier != nil
     }
 
@@ -1069,14 +1114,15 @@ public final class MonitorStore {
     }
 
     private func evaluateWatchdogs(with snap: MonitorSnapshot) {
+        let sustainSeconds = TimeInterval(max(1, watchdogRunawaySustainMinutes) * 60)
         let config = WatchdogConfig(
             orphanAlertEnabled: watchdogOrphanAlertEnabled,
             orphanGraceSeconds: TimeInterval(max(1, watchdogOrphanDelayMinutes) * 60),
             autoCleanIdleOrphans: watchdogAutoCleanOrphans,
             runawayCPUEnabled: watchdogRunawayCPUEnabled,
             runawayCPUThresholdPercent: watchdogRunawayCPUThreshold,
-            runawaySustainSeconds: 20,
-            runawayCooldownSeconds: 300
+            runawaySustainSeconds: sustainSeconds,
+            runawayCooldownSeconds: 600
         )
         let actions = watchdogEngine.evaluate(snapshot: snap, config: config, now: snap.timestamp)
         for action in actions {
@@ -1092,12 +1138,20 @@ public final class MonitorStore {
                         kind: .exited,
                         title: "Auto-cleaned \(summary)",
                         detail: "Orphan Guard",
-                        processIdentity: nil
+                        processIdentity: nil,
+                        historyJumpTimestamp: snap.timestamp
                     ))
                     showToast("Orphan Guard cleaned \(summary)")
                     postLocalNotification(
                         title: "Orphan Guard Cleaned \(summary)",
-                        body: "Stopped \(count) idle detached AI process\(count == 1 ? "" : "es") after \(watchdogOrphanDelayMinutes)m."
+                        body: "Stopped \(count) idle detached AI process\(count == 1 ? "" : "es") after \(watchdogOrphanDelayMinutes)m.",
+                        soundEnabled: false,
+                        categoryIdentifier: WatchdogNotificationRoute.orphanCategoryIdentifier,
+                        userInfo: WatchdogNotificationRoute.orphan(
+                            timestamp: snap.timestamp,
+                            processName: orphans.first?.name,
+                            processPID: orphans.first?.pid
+                        ).toUserInfo()
                     )
                 }
 
@@ -1109,46 +1163,352 @@ public final class MonitorStore {
                     kind: .orphaned,
                     title: "\(count) orphan\(count == 1 ? "" : "s") persisting",
                     detail: names,
-                    processIdentity: orphans.first?.identity
+                    processIdentity: orphans.first?.identity,
+                    historyJumpTimestamp: snap.timestamp,
+                    culpritProcessName: orphans.first?.name,
+                    culpritProcessPID: orphans.first?.pid
                 ))
                 if hasVisibleSurface {
                     showToast("Orphan Guard: \(count) detached AI process\(count == 1 ? "" : "es")")
                 }
-                postLocalNotification(
-                    title: "\(count) Orphaned AI Process\(count == 1 ? "" : "es") Running",
-                    body: "\(names) persisted for \(watchdogOrphanDelayMinutes)+ minutes after the agent exited."
-                )
-
-            case .notifyRunawayCPU(let aiCPU, let topName):
-                let pct = MetricFormat.cpu(aiCPU)
-                let detail = topName.map { "Top: \($0)" } ?? "Sustained AI workload"
-                appendActivityEvent(ActivityEvent(
-                    timestamp: snap.timestamp,
-                    kind: .spawned,
-                    title: "High AI CPU (\(pct))",
-                    detail: detail,
-                    processIdentity: snap.aiProcesses.max(by: { $0.cpuPercent < $1.cpuPercent })?.identity
-                ))
-                if hasVisibleSurface {
-                    showToast("Runaway Guard: AI CPU at \(pct)")
+                if !snap.isDemoData {
+                    postLocalNotification(
+                        title: "\(count) Orphaned AI Process\(count == 1 ? "" : "es") Running",
+                        body: "\(names) persisted for \(watchdogOrphanDelayMinutes)+ minutes after the agent exited.",
+                        soundEnabled: false,
+                        categoryIdentifier: WatchdogNotificationRoute.orphanCategoryIdentifier,
+                        userInfo: WatchdogNotificationRoute.orphan(
+                            timestamp: snap.timestamp,
+                            processName: orphans.first?.name,
+                            processPID: orphans.first?.pid
+                        ).toUserInfo()
+                    )
                 }
-                postLocalNotification(
-                    title: "Sustained High AI CPU (\(pct))",
-                    body: topName.map { "\($0) and AI workloads exceeded \(Int(watchdogRunawayCPUThreshold))% of Mac CPU." }
-                        ?? "AI workloads exceeded \(Int(watchdogRunawayCPUThreshold))% of Mac CPU."
+
+            case .notifyRunawayCPU(let alert):
+                if !snap.isDemoData {
+                    recordAndDeliverRunawayAlert(alert, postSystemNotification: true)
+                }
+            }
+        }
+    }
+
+    private func recordAndDeliverRunawayAlert(
+        _ alert: RunawayCPUAlert,
+        postSystemNotification: Bool,
+        isTest: Bool = false
+    ) {
+        let cutoff = alert.triggeredAt.addingTimeInterval(-HistoryRetention.maxRetentionSeconds)
+        recentRunawayAlerts.removeAll { $0.spikeTimestamp < cutoff }
+        recentRunawayAlerts.insert(alert, at: 0)
+        if recentRunawayAlerts.count > 12 {
+            recentRunawayAlerts.removeLast(recentRunawayAlerts.count - 12)
+        }
+        activeRunawayAlert = alert
+
+        if !showDemoData {
+            checkpointRollingHistoryNow()
+        }
+
+        let peakPct = MetricFormat.cpu(alert.peakCPUPercent)
+        let mins = max(1, Int((alert.sustainedSeconds / 60.0).rounded()))
+        let culpritParts = [alert.topOwnerName, alert.topProcessName].compactMap { $0 }.filter { !$0.isEmpty }
+        let culpritSummary = culpritParts.isEmpty ? "AI workloads" : culpritParts.joined(separator: " · ")
+
+        let matchingLiveID = alert.topProcessPID.flatMap { pid in
+            snapshot.aiProcesses.first(where: { $0.pid == pid })?.identity
+        } ?? snapshot.aiProcesses.max(by: { $0.cpuPercent < $1.cpuPercent })?.identity
+
+        appendActivityEvent(ActivityEvent(
+            timestamp: alert.triggeredAt,
+            kind: .runawayCPU,
+            title: "High AI CPU (\(peakPct))",
+            detail: "\(culpritSummary) · \(mins)m+ sustained",
+            processIdentity: matchingLiveID,
+            historyJumpTimestamp: alert.spikeTimestamp,
+            culpritProcessName: alert.topProcessName,
+            culpritProcessPID: alert.topProcessPID
+        ))
+
+        if hasVisibleSurface || isTest {
+            showToast(
+                "Sustained AI CPU \(peakPct) (\(mins)m+)",
+                action: StatusToastAction(label: "Inspect Spike") { [weak self] in
+                    self?.inspectRunawayAlertInHistory(alert)
+                },
+                durationSeconds: 7.0
+            )
+        }
+
+        if postSystemNotification {
+            let route = WatchdogNotificationRoute.runawayCPU(
+                spikeTimestamp: alert.spikeTimestamp,
+                alertTimestamp: alert.triggeredAt,
+                sustainedSeconds: alert.sustainedSeconds,
+                peakCPUPercent: alert.peakCPUPercent,
+                topProcessName: alert.topProcessName,
+                topProcessPID: alert.topProcessPID,
+                topOwnerName: alert.topOwnerName
+            )
+            let titlePrefix = isTest ? "Test Alert · " : ""
+            let bodyText = "\(culpritSummary) stayed above \(Int(alert.thresholdPercent))% for \(mins)m. Click to jump to this spike in History."
+            postLocalNotification(
+                title: "\(titlePrefix)Sustained High AI CPU (\(peakPct))",
+                body: bodyText,
+                soundEnabled: watchdogRunawaySoundEnabled,
+                categoryIdentifier: WatchdogNotificationRoute.runawayCategoryIdentifier,
+                userInfo: route.toUserInfo()
+            )
+        }
+    }
+
+    /// Sends a test runaway-CPU alert pointing at the current History CPU peak so users can
+    /// verify macOS notification permissions and click straight into that spike in History.
+    public func sendTestRunawayAlert() {
+        let targetPoint = HistoryAnalyzer.summarize(history).peakCPUPoint ?? history.last
+        let now = Date()
+        let spikeTs = targetPoint?.timestamp ?? now
+        let peakCPU = targetPoint?.aiTotalCPUPercent ?? max(snapshot.aiNormalizedCPUPercent, watchdogRunawayCPUThreshold)
+        let topProc = targetPoint?.processes.max(by: { $0.cpuPercent < $1.cpuPercent })
+        let topOwner = targetPoint?.owners.max(by: { $0.cpuPercent < $1.cpuPercent })
+        let sustainSec = TimeInterval(max(1, watchdogRunawaySustainMinutes) * 60)
+
+        let alert = RunawayCPUAlert(
+            aiCPUPercent: peakCPU,
+            peakCPUPercent: peakCPU,
+            startedAt: spikeTs.addingTimeInterval(-sustainSec),
+            spikeTimestamp: spikeTs,
+            triggeredAt: now,
+            sustainedSeconds: sustainSec,
+            thresholdPercent: watchdogRunawayCPUThreshold,
+            topProcessName: topProc?.name ?? snapshot.aiProcesses.max(by: { $0.cpuPercent < $1.cpuPercent })?.name,
+            topProcessPID: topProc?.pid ?? snapshot.aiProcesses.max(by: { $0.cpuPercent < $1.cpuPercent })?.pid,
+            topOwnerName: topOwner?.title ?? snapshot.aiProcesses.max(by: { $0.cpuPercent < $1.cpuPercent })?.harnessName
+        )
+
+        recordAndDeliverRunawayAlert(alert, postSystemNotification: true, isTest: true)
+        if !Self.supportsUserNotifications {
+            showToast(
+                "Run WhatsUp.app for macOS banners · Test alert ready",
+                action: StatusToastAction(label: "Inspect Spike") { [weak self] in
+                    self?.inspectRunawayAlertInHistory(alert)
+                },
+                durationSeconds: 6.0
+            )
+        }
+    }
+
+    public func dismissActiveRunawayAlert() {
+        activeRunawayAlert = nil
+    }
+
+    public func inspectRunawayAlertInHistory(_ alert: RunawayCPUAlert) {
+        if activeRunawayAlert?.id == alert.id || activeRunawayAlert?.spikeTimestamp == alert.spikeTimestamp {
+            activeRunawayAlert = nil
+        }
+        if statusAction != nil {
+            clearStatusToast()
+        }
+        jumpToHistorySpike(
+            at: alert.spikeTimestamp,
+            sustainedSeconds: alert.sustainedSeconds,
+            processName: alert.topProcessName,
+            pid: alert.topProcessPID,
+            ownerName: alert.topOwnerName
+        )
+    }
+
+    public func handleNotificationRoute(_ route: WatchdogNotificationRoute) {
+        switch route {
+        case let .runawayCPU(spikeTimestamp, _, sustainedSeconds, _, topProcessName, topProcessPID, topOwnerName):
+            if history.isEmpty && !showDemoData {
+                pendingNotificationRoute = route
+                loadedHistoryArchive = nil
+                selectedTab = .history
+                showSidebar = true
+                return
+            }
+            activeRunawayAlert = nil
+            jumpToHistorySpike(
+                at: spikeTimestamp,
+                sustainedSeconds: sustainedSeconds,
+                processName: topProcessName,
+                pid: topProcessPID,
+                ownerName: topOwnerName
+            )
+
+        case let .orphan(timestamp, processName, processPID):
+            if let pid = processPID,
+               let live = snapshot.allProcesses.first(where: { $0.pid == pid }) {
+                selectedTab = .processes
+                showSidebar = true
+                inspect(.process(live.identity))
+            } else {
+                if history.isEmpty && !showDemoData {
+                    pendingNotificationRoute = route
+                    loadedHistoryArchive = nil
+                    selectedTab = .history
+                    showSidebar = true
+                    return
+                }
+                jumpToHistorySpike(
+                    at: timestamp,
+                    sustainedSeconds: 60,
+                    processName: processName,
+                    pid: processPID,
+                    ownerName: nil
                 )
             }
         }
     }
 
-    private func postLocalNotification(title: String, body: String) {
+    /// Switches straight to the History tab, adjusts the timeframe window to frame the spike,
+    /// pins the scrubber onto the exact spike sample, and selects the offending process/owner.
+    public func jumpToHistorySpike(
+        at spikeTimestamp: Date,
+        sustainedSeconds: TimeInterval = 300,
+        processName: String? = nil,
+        pid: Int32? = nil,
+        ownerName: String? = nil
+    ) {
+        loadedHistoryArchive = nil
+        searchQuery = ""
+        selectedTab = .history
+        showSidebar = true
+
+        guard !history.isEmpty else {
+            historySelectedTimestamp = spikeTimestamp
+            return
+        }
+
+        let latestTs = history.last?.timestamp ?? Date()
+        let age = max(0, latestTs.timeIntervalSince(spikeTimestamp))
+        let desiredSpan = max(age + 60, sustainedSeconds + 60)
+        if desiredSpan <= TelemetryWindow.oneMin.seconds {
+            telemetryWindow = .oneMin
+        } else if desiredSpan <= TelemetryWindow.fiveMin.seconds {
+            telemetryWindow = .fiveMin
+        } else if desiredSpan <= TelemetryWindow.fifteenMin.seconds {
+            telemetryWindow = .fifteenMin
+        } else {
+            telemetryWindow = .thirtyMin
+        }
+
+        let points = activeHistoryPoints
+        guard let nearest = nearestHistoryPoint(to: spikeTimestamp, in: points) else {
+            historySelectedTimestamp = spikeTimestamp
+            return
+        }
+
+        let drift = abs(nearest.timestamp.timeIntervalSince(spikeTimestamp))
+        if drift > 120 {
+            let fallback = activeHistorySummary.peakCPUPoint ?? nearest
+            historySelectedTimestamp = fallback.timestamp
+            historyBreakdownMode = .owners
+            historySelectedOwnerID = fallback.owners.max(by: { $0.cpuPercent < $1.cpuPercent })?.id
+            historySelectedProcessID = nil
+            let df = DateFormatter()
+            df.dateFormat = "HH:mm"
+            showToast("Spike from \(df.string(from: spikeTimestamp)) aged out of 30m buffer")
+            return
+        }
+
+        historySelectedTimestamp = nearest.timestamp
+
+        let matchedProc: HistoricalProcessSample? = {
+            if let pid, let exact = nearest.processes.first(where: { $0.pid == pid }) {
+                return exact
+            }
+            if let processName, !processName.isEmpty {
+                let matches = nearest.processes.filter {
+                    $0.name.caseInsensitiveCompare(processName) == .orderedSame ||
+                        $0.displayTitle.localizedCaseInsensitiveContains(processName)
+                }
+                if let best = matches.max(by: { $0.cpuPercent < $1.cpuPercent }) {
+                    return best
+                }
+            }
+            return nearest.processes.max(by: { $0.cpuPercent < $1.cpuPercent })
+        }()
+
+        let matchedOwner: HistoricalOwnerSample? = {
+            if let ownerName, !ownerName.isEmpty {
+                if let exact = nearest.owners.first(where: { $0.title.caseInsensitiveCompare(ownerName) == .orderedSame }) {
+                    return exact
+                }
+                if let nested = nearest.owners.first(where: { $0.agentNames.contains { $0.caseInsensitiveCompare(ownerName) == .orderedSame } }) {
+                    return nested
+                }
+            }
+            if let proc = matchedProc {
+                if let hk = proc.harnessKind, let match = nearest.owners.first(where: { $0.agentKind == hk }) {
+                    return match
+                }
+                if let ak = proc.agentKind, let match = nearest.owners.first(where: { $0.agentKind == ak }) {
+                    return match
+                }
+            }
+            return nearest.owners.max(by: { $0.cpuPercent < $1.cpuPercent })
+        }()
+
+        historySelectedOwnerID = matchedOwner?.id
+        if let proc = matchedProc {
+            historyBreakdownMode = .processes
+            historySelectedProcessID = proc.id
+        } else {
+            historyBreakdownMode = .owners
+            historySelectedProcessID = nil
+        }
+    }
+
+    /// Runaway CPU alerts whose spike timestamp falls inside the currently active History window.
+    public var runawayAlertsInActiveWindow: [RunawayCPUAlert] {
+        guard loadedHistoryArchive == nil,
+              let start = activeHistoryPoints.first?.timestamp,
+              let end = activeHistoryPoints.last?.timestamp else { return [] }
+        let lo = start.addingTimeInterval(-5)
+        let hi = end.addingTimeInterval(5)
+        return recentRunawayAlerts.filter { $0.spikeTimestamp >= lo && $0.spikeTimestamp <= hi }
+    }
+
+    private func postLocalNotification(
+        title: String,
+        body: String,
+        soundEnabled: Bool,
+        categoryIdentifier: String,
+        userInfo: [String: String]
+    ) {
         guard Self.supportsUserNotifications else { return }
-        let content = UNMutableNotificationContent()
-        content.title = title
-        content.body = body
-        content.sound = .default
-        let req = UNNotificationRequest(identifier: "whatsup-\(UUID().uuidString)", content: content, trigger: nil)
-        UNUserNotificationCenter.current().add(req)
+        Task { @MainActor in
+            let center = UNUserNotificationCenter.current()
+            let settings = await center.notificationSettings()
+            let canDeliver: Bool
+            switch settings.authorizationStatus {
+            case .authorized, .provisional, .ephemeral:
+                canDeliver = true
+            case .notDetermined:
+                canDeliver = (try? await center.requestAuthorization(options: [.alert, .sound])) ?? false
+            case .denied:
+                canDeliver = false
+            @unknown default:
+                canDeliver = false
+            }
+            guard canDeliver else { return }
+
+            let content = UNMutableNotificationContent()
+            content.title = title
+            content.body = body
+            content.sound = soundEnabled ? .default : nil
+            content.categoryIdentifier = categoryIdentifier
+            content.userInfo = userInfo
+
+            let req = UNNotificationRequest(
+                identifier: "whatsup-\(UUID().uuidString)",
+                content: content,
+                trigger: nil
+            )
+            try? await center.add(req)
+        }
     }
 
     private func appendActivityEvent(_ event: ActivityEvent) {
@@ -1200,6 +1560,11 @@ public final class MonitorStore {
             }
         )
         HistoryRetention.append(point, to: &history)
+
+        if let pending = pendingNotificationRoute {
+            pendingNotificationRoute = nil
+            handleNotificationRoute(pending)
+        }
 
         if !snap.isDemoData && Date().timeIntervalSince(lastRollingCheckpointAt) >= 30 {
             checkpointRollingHistoryNow()
@@ -1370,7 +1735,10 @@ public final class MonitorStore {
                     timestamp: $0.timestamp,
                     kind: $0.kind.rawValue,
                     title: $0.title,
-                    detail: $0.detail
+                    detail: $0.detail,
+                    jumpTimestamp: $0.historyJumpTimestamp,
+                    culpritProcessName: $0.culpritProcessName,
+                    culpritProcessPID: $0.culpritProcessPID
                 )
             }
     }
@@ -1479,7 +1847,10 @@ public final class MonitorStore {
                     timestamp: $0.timestamp,
                     kind: $0.kind.rawValue,
                     title: $0.title,
-                    detail: $0.detail
+                    detail: $0.detail,
+                    jumpTimestamp: $0.historyJumpTimestamp,
+                    culpritProcessName: $0.culpritProcessName,
+                    culpritProcessPID: $0.culpritProcessPID
                 )
             }
 
@@ -3963,16 +4334,30 @@ public final class MonitorStore {
         }
     }
 
-    private func showToast(_ text: String) {
+    public func clearStatusToast() {
+        messageClearTask?.cancel()
+        withAnimation(Motion.resolved(Motion.snappy)) {
+            statusMessage = nil
+            statusAction = nil
+        }
+    }
+
+    private func showToast(
+        _ text: String,
+        action: StatusToastAction? = nil,
+        durationSeconds: Double = 2.8
+    ) {
         withAnimation(Motion.resolved(Motion.snappy)) {
             statusMessage = text
+            statusAction = action
         }
         messageClearTask?.cancel()
         messageClearTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(2.8))
+            try? await Task.sleep(for: .seconds(durationSeconds))
             if !Task.isCancelled {
                 withAnimation(Motion.resolved(Motion.snappy)) {
                     self?.statusMessage = nil
+                    self?.statusAction = nil
                 }
             }
         }

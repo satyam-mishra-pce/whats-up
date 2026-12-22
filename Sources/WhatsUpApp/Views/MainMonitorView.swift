@@ -69,13 +69,28 @@ struct MainMonitorView: View {
                                     .transition(.move(edge: .bottom).combined(with: .opacity))
                             }
                             if let message = store.statusMessage {
-                                Text(message)
-                                    .font(.system(size: 12, weight: .medium))
-                                    .foregroundStyle(.primary)
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 8)
-                                    .glassCapsule()
-                                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                                HStack(spacing: 10) {
+                                    Text(message)
+                                        .font(.system(size: 12, weight: .medium))
+                                        .foregroundStyle(.primary)
+                                    if let action = store.statusAction {
+                                        Button {
+                                            withAnimation(Motion.resolved(Motion.snappy)) {
+                                                action.perform()
+                                                store.clearStatusToast()
+                                            }
+                                        } label: {
+                                            Text(action.label)
+                                                .font(.system(size: 11.5, weight: .semibold))
+                                                .foregroundStyle(Palette.cpu)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                                .glassCapsule()
+                                .transition(.move(edge: .bottom).combined(with: .opacity))
                             }
                             if store.showBottomStatusBar && store.selectedTab != .history {
                                 bottomStatusBar

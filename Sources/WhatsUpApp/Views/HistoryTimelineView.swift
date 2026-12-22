@@ -107,8 +107,8 @@ struct HistoryTimelineView: View {
                         peakTimestamp: sum.peakRAMPoint?.timestamp
                     )
 
-                    if !sum.spikes.isEmpty {
-                        spikesRibbon(spikes: sum.spikes)
+                    if !sum.spikes.isEmpty || !store.runawayAlertsInActiveWindow.isEmpty {
+                        spikesRibbon(spikes: sum.spikes, alerts: store.runawayAlertsInActiveWindow)
                     }
                 }
                 .padding(.horizontal, WorkspaceLayout.rowHorizontalPadding)
@@ -465,8 +465,13 @@ struct HistoryTimelineView: View {
 
     // MARK: - Notable Spikes Quick-Jump Strip
 
-    private func spikesRibbon(spikes: [HistorySpikeEvent]) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
+    private func spikesRibbon(spikes: [HistorySpikeEvent], alerts: [RunawayCPUAlert]) -> some View {
+        // Deduplicate spikes that coincide with an alerted runaway spike so we don't show duplicate chips
+        let filteredSpikes = spikes.filter { spike in
+            !alerts.contains { abs($0.spikeTimestamp.timeIntervalSince(spike.timestamp)) < 5.0 && spike.kind == .cpu }
+        }
+
+        return ScrollView(.horizontal, showsIndicators: false) {
             GlassEffectContainer(spacing: 6) {
                 HStack(spacing: 6) {
                     Text("Spikes")
@@ -474,7 +479,50 @@ struct HistoryTimelineView: View {
                         .foregroundStyle(.tertiary)
                         .padding(.trailing, 2)
 
-                    ForEach(spikes) { spike in
+                    ForEach(alerts) { alert in
+                        let isSelected = store.historySelectedTimestamp.map {
+                            abs($0.timeIntervalSince(alert.spikeTimestamp)) < 3.0
+                        } ?? false
+                        let culprit = [alert.topOwnerName, alert.topProcessName]
+                            .compactMap { $0 }
+                            .filter { !$0.isEmpty }
+                            .joined(separator: " · ")
+                        Button {
+                            withAnimation(Motion.resolved(Motion.snappy)) {
+                                store.inspectRunawayAlertInHistory(alert)
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "bell.badge")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                                Text(shortClock(alert.spikeTimestamp))
+                                    .font(.system(size: 10, weight: .medium))
+                                    .monospacedDigit()
+                                    .foregroundStyle(.secondary)
+                                Text(culprit.isEmpty ? "Runaway CPU" : culprit)
+                                    .font(.system(size: 10.5, weight: isSelected ? .semibold : .medium))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                Text(MetricFormat.cpu(alert.peakCPUPercent))
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .monospacedDigit()
+                                    .foregroundStyle(Palette.cpu)
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(
+                                isSelected ? Color.primary.opacity(colorScheme == .dark ? 0.16 : 0.10) : Color.clear,
+                                in: Capsule()
+                            )
+                            .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .glassEffect(.regular.interactive(), in: Capsule())
+                        .help("Jump to alerted sustained CPU spike")
+                    }
+
+                    ForEach(filteredSpikes) { spike in
                         let isSelected = store.historySelectedTimestamp.map {
                             abs($0.timeIntervalSince(spike.timestamp)) < 2.0
                         } ?? false
@@ -1751,25 +1799,50 @@ struct HistoryInspectorContent: View {
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(.secondary)
 
-                    ForEach(events) { ev in
-                        HStack(spacing: 8) {
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(ev.title)
-                                    .font(.system(size: 11.5, weight: .medium))
-                                    .foregroundStyle(ev.kind == "Orphan" ? Palette.orphan : .primary)
-                                    .lineLimit(1)
-                                Text(ev.detail)
-                                    .font(.system(size: 10))
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
+                    GlassEffectContainer(spacing: 5) {
+                        VStack(spacing: 5) {
+                            ForEach(events) { ev in
+                                Button {
+                                    withAnimation(Motion.resolved(Motion.snappy)) {
+                                        let targetTs = ev.jumpTimestamp ?? ev.timestamp
+                                        if store.loadedHistoryArchive != nil {
+                                            store.selectHistoryMoment(targetTs)
+                                        } else {
+                                            store.jumpToHistorySpike(
+                                                at: targetTs,
+                                                sustainedSeconds: 60,
+                                                processName: ev.culpritProcessName,
+                                                pid: ev.culpritProcessPID
+                                            )
+                                        }
+                                    }
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            Text(ev.title)
+                                                .font(.system(size: 11.5, weight: .medium))
+                                                .foregroundStyle(ev.kind == "Orphan" ? Palette.orphan : .primary)
+                                                .lineLimit(1)
+                                            Text(ev.detail)
+                                                .font(.system(size: 10))
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                        }
+                                        Spacer(minLength: 6)
+                                        Text(shortClock(ev.jumpTimestamp ?? ev.timestamp))
+                                            .font(.system(size: 10))
+                                            .monospacedDigit()
+                                            .foregroundStyle(.tertiary)
+                                    }
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 5.5)
+                                    .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                }
+                                .buttonStyle(.plain)
+                                .glassEffect(.regular.interactive(), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .help("Jump to this event in History")
                             }
-                            Spacer(minLength: 6)
-                            Text(shortClock(ev.timestamp))
-                                .font(.system(size: 10))
-                                .monospacedDigit()
-                                .foregroundStyle(.tertiary)
                         }
-                        .padding(.vertical, 2)
                     }
                 }
             }
